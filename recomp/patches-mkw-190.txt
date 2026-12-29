@@ -2196,6 +2196,7 @@ site logichz main 64bef4 1e38010a @page:x10 b940154a   # tick: +0xfc wait of a s
 site logichz main 64e29c 0b080128 f81f0ff0 @page:x16 b9401610 1b102508 f84107f0   # tick: +0xa4 window of 90 steps, -1 or -3 a step
 site logichz main 64e2a0 11000549 f81f0ff0 @page:x16 b9401610 0b100149 f84107f0   # tick: +0xa8, its age
 site logichz main 20a7d8 11000508 f81f0ff0 @page:x16 b9401610 0b100108 f84107f0   # tick: kart +0x4a0, a wait counted up from below zero
+site logichz main 633808 1a8ab7e8 f81f0ff0 @page:x16 b9401610 0b100150 1a90b3e8 f84107f0   # tick: +0xfdc, steps compared with 150
 site logichz main 633884 1a88a548 f81f0ff0 @page:x16 b9401610 0b100108 1a88a148 f84107f0   # tick: +0xfc8, steps compared with 60, 90 and 150
 site logichz main 5c1104 51000909 f81f0ff0 @page:x16 b9401610 4b100509 f84107f0   # tick: item countdown +0x70, two a step
 site logichz main 64bf80 11000508 f81f0ff0 @page:x16 b9401610 0b100108 f84107f0   # tick: +0x104 age, -1 idle
