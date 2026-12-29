@@ -17,6 +17,7 @@
   inverts act once per count, not on each step that sees it (hold, gate, toggle);
 - the lines of 1.9.0 for the ring of ground normals and for three entries on 0 are run word by word: a push always finds
   room, an entry runs on one image;
+- the kart's springs (a drift's angle, its body's lean) follow the curve of 60 Hz at every rate;
 - of 1.9.0's rows, an `== 1` read after its counter's add goes with a plain tick, and what a hand line completes is
   there with it;
 - a site whose replacement breaks the generator's flag rule (one flag word, the original's kind) is left out.
@@ -26,8 +27,10 @@ Usage: uv run pytest tests/recomp/test_logic_steps.py
 
 from __future__ import annotations
 
+import functools
 import re
 import sqlite3
+import struct
 import sys
 from pathlib import Path
 
@@ -431,6 +434,7 @@ def test_the_replay_clock_reaches_every_step():
         assert f"site logichz main {site} 1e2e1001 1e254000 @page:x16 bd403201 " in text
 
 
+@functools.lru_cache(maxsize=None)
 def hand_words(site: str) -> list[int]:
     """The replacement of a logichz line of 1.9.0 without its page load (the page is then in the register it names)."""
     text = (ROOT / "recomp" / "patches-mkw-190.txt").read_text(encoding="utf-8")
@@ -486,3 +490,75 @@ def test_the_first_step_of_a_state_runs_on_one_image(site: str, hz: int) -> None
             entries += n == 0
             n = run(hand_words(site), {8: n}, {(16, 0x14): frame})[8]
         assert entries == 1, (site, hz, phase)
+
+
+@functools.lru_cache(maxsize=None)
+def slot(off: int, hz: int) -> float:
+    """A slot's value at a logic rate, as logic_slots_fill (runtime/core/boot/patches.c) writes it."""
+    text = (ROOT / "recomp" / "patches-mkw-190.txt").read_text(encoding="utf-8")
+    found = re.search(rf"^slot {off:x} (\w+) ([0-9a-f]{{8}})", text, re.M)
+    assert found, hex(off)
+    value, r = struct.unpack("<f", bytes.fromhex(found[2])[::-1])[0], 60 / hz
+    return {"scale": value * r, "decay": value**r, "lerp": 1 - (1 - value) ** r}[found[1]]
+
+
+def frun(site: str, regs: dict[int, float], hz: int) -> float:
+    """The register that the line of a float operation leaves its result in: what it adds, multiplies and loads."""
+    words = hand_words(site)
+    s, stack = dict(regs), {}
+    for w in words:
+        d, n, m, a = w & 31, w >> 5 & 31, w >> 16 & 31, w >> 10 & 31
+        if w in (0xF81F0FF0, 0xF84107F0):  # x16 pushed and popped
+            continue
+        if w >> 22 in (0x2F4, 0x2F5) and n == 31:
+            if w >> 22 == 0x2F4:
+                stack[w >> 10 & 0xFFF] = s.get(d, 0.0)
+            else:
+                s[d] = stack[w >> 10 & 0xFFF]
+        elif w >> 22 == 0x2F5 and n == 16:
+            s[d] = slot((w >> 10 & 0xFFF) * 4, hz)
+        elif w & 0xFFFFFFE0 == 0x1E2E1000:  # fmov, #1.0
+            s[d] = 1.0
+        elif w & 0xFFE0FC00 == 0x1E200800:
+            s[d] = s[n] * s[m]
+        elif w & 0xFFE0FC00 == 0x1E203800:
+            s[d] = s[n] - s[m]
+        elif w & 0xFFE08000 == 0x1F000000:
+            s[d] = s[a] + s[n] * s[m]
+        else:
+            raise AssertionError(f"{w:08x}")
+    changed = {k for k in regs if s[k] != regs[k]}
+    assert len(changed) <= 1, (site, changed)  # the registers it borrowed are back
+    return s[2]
+
+
+# (input's add, the two of the first stage, the two of the second, the second stage's decay), 0x649a70 and 0x1de350
+SPRINGS = [("649f24", "649f50", None, "649f80", "649f84", 0.9462), (None, "1de934", "1de938", "1de96c", "1de970", 0.9)]
+
+
+@pytest.mark.parametrize("hz", [120, 144, 240])
+@pytest.mark.parametrize("spring", SPRINGS)
+def test_a_spring_of_the_kart_follows_the_same_curve_at_every_rate(spring: tuple, hz: int) -> None:
+    """The angle that a drift opens (+0x3a8 of the kart) and the lean of its body are springs of two stages, each a decay
+    and an add a step. With the second decay of the first left as it was, a drift opened to 60 % of its angle at 120 Hz;
+    with the adds of the other, the body turned further than at 60."""
+    push, decay1, add1, decay2, add2, second = spring
+
+    def curve(rate: int) -> list[float]:
+        x = v = 0.0
+        out = []
+        for i in range(rate * 2):
+            if rate == 60:
+                v = 0.9 * v + 0.01
+                x = second * x + v
+            else:
+                kick = 0.01 if push is None else frun(push, {0: 0.01, 2: 0.0}, rate)
+                v = frun(decay1, {1: 0.9, 2: v}, rate)
+                v = v + kick if add1 is None else frun(add1, {2: v, 3: kick}, rate)
+                x = frun(add2, {2: frun(decay2, {1: second, 2: x}, rate), 3: v}, rate)
+            if (i + 1) * 12 % rate == 0:
+                out.append(x)
+        return out
+
+    top = max(curve(60))
+    assert curve(hz) == pytest.approx(curve(60), abs=0.06 * top)

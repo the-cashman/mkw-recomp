@@ -2454,6 +2454,11 @@ site logichz main 647224 1e222821 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0441 
 site logichz main 647b70 1e252884 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f10a4 bd400bff f84107f0   # added every step -> every frame: spring, second stage
 site logichz main 649d2c 1e232842 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0862 bd400bff f84107f0   # added every step -> every frame: spring, second stage
 site logichz main 649f84 1e232842 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0862 bd400bff f84107f0   # added every step -> every frame: spring, second stage
+site logichz main 649f80 1e210842 f81f0ff0 bd000bff @page:x16 bd4a321f 1e3f0842 bd400bff f84107f0   # decay 0.9462 a step: f_649a70, the drift's spring (+0x3a8 of the kart), the twin of 649d28
+site logichz main 1de934 1e220822 f81f0ff0 bd000bff bd000ffe @page:x16 bd4a3e1f 1e2e101e 1e3f3bde 1f1f783e 1e220bc2 bd400bff bd400ffe f84107f0   # decay in a register, 1-(1-A)*60/N: spring f_1de350, first stage
+site logichz main 1de938 1e232842 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0862 bd400bff f84107f0   # added every step -> every frame: spring f_1de350, steady inputs (0x1de880, 0x1de8f8)
+site logichz main 1de970 1e232842 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0862 bd400bff f84107f0   # added every step -> every frame: spring f_1de350, second stage
+site logichz main 1deb08 1e232842 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0862 bd400bff f84107f0   # added every step -> every frame: spring f_1de350, second stage
 site logichz main 64a150 1e222821 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0441 bd400bff f84107f0   # added every step -> every frame: spring, second stage
 site logichz main 6502cc 1e222821 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0441 bd400bff f84107f0   # added every step -> every frame: spring, second stage
 site logichz main 6471b0 1e2029e0 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f01e0 bd400bff f84107f0   # added every step -> every frame: spring, steady input
