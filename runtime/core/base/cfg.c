@@ -710,7 +710,6 @@ static const CfgRow rows[] = {
     K("SEQ_UNTIL"),
     K("SEQ_WATCH"),
     K("SHADOW"),
-    K("SHADOW_AHEAD"),   // vk_mem_shadow.c: the last large submission's pools synced as the next begins
     K("SHADOW_AUTO_RUNS"),
     K("SHADOW_CACHED"),
     K("SHADOW_CPU_GEN"),

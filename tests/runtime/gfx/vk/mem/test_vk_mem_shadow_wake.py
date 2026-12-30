@@ -40,7 +40,6 @@ static uint64_t sync_fence, vk_replay_submit, s_early, s_t_early, rec = 1, signa
 #define RT_KNOB_ON(k) (k)
 #define rt_knob(name, def) knob
 #define qpc() 0ull
-#define ahead_note(r, f) ((void)(r))
 #define sdone_drain() ((void)0)
 #define spend_take() ((void)0)
 #define early_bases() ((void)0)
@@ -64,7 +63,7 @@ static void *recorder(void *a) {
     for (int i = 0; i < 60000; i++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         PoolRec *r = &pools[x % N];
-        if (__atomic_load_n(&r->stouched, __ATOMIC_RELAXED) != 1) shadow_touch(r);
+        if (!__atomic_load_n(&r->stouched, __ATOMIC_RELAXED)) shadow_touch(r);   // as vk_mem_resolve asks
         if (!(x >> 20 & 63)) __atomic_fetch_add(&rec, 1, __ATOMIC_RELAXED);   // the next submission
         if (!(x >> 26 & 255)) nanosleep(&(struct timespec){0, 20000}, NULL);   // the early thread gets to sleep
     }
