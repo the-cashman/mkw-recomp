@@ -5,7 +5,8 @@ on model CPUs (cores, L3 groups, fast and slow processors) that print each affin
   fastest core and the process off that whole core, its sibling found by core and not by number (AMD numbers siblings
   0 and 16 on Linux). On a hybrid CPU a fast core only with 8 fast processors left besides it, else the last physical
   core (16/11/2026: the last core alone was an E-core, +4.0 ms a frame; #497). Off by default on Windows with a
-  hybrid CPU (#1125: 13.7 frames over 100 ms a minute on a P-core, 88 on an E-core, 0.21 without the placement).
+  hybrid CPU (#1125: 13.7 frames over 100 ms a minute on a P-core, 88 on an E-core, 0.21 without the placement), and on
+  Linux with 8 cores or more of one kind on one L3, where the recording chunks and the game need the core more.
 - MKW_FAST_CORES (Linux, a hybrid CPU with 8 fast processors to spare): the frame's threads on the fast cores.
 - MKW_SUBMIT_APART: "vk submit" and "vk present" with the frame's threads, not on the replay's processor (aff2).
 - MKW_HELPERS_APART: a thread that works beside the replay thread moves itself to the frame's processors before its first
@@ -153,6 +154,8 @@ def bits(*ps: int | range) -> str:
 
 # 6 cores with SMT, siblings k and k+6 (as AMD's are on Linux), one L3
 SMT6 = core_masks(*((k, k + 6) for k in range(6)))
+# 8 cores with SMT, siblings k and k+8, one L3
+SMT8 = core_masks(*((k, k + 8) for k in range(8)))
 # 4 and 5 cores without SMT, 2 with it
 PLAIN4, PLAIN5 = (core_masks(*((k,) for k in range(n))) for n in (4, 5))
 SMT2 = core_masks((0, 2), (1, 3))
@@ -213,6 +216,14 @@ def test_six_core_smt_replay_core_by_default_on_linux_only(exe: Path) -> None:
     else:
         others = bits(range(0, 5), range(6, 11))
         assert first == [f"process {others}", "replay 20"]
+
+
+def test_eight_cores_on_one_l3_keep_no_replay_core_by_default_on_linux(exe: Path) -> None:
+    # Ryzen 7 5700X3D: the chunk threads record, and the replay thread's own core was the one they and the game lacked
+    first = run(exe, SMT8)[0]
+    others = [f"process {bits(range(0, 7), range(8, 15))}", f"replay {bits(7)}"]
+    assert first == (others if os.name == "nt" else [])
+    assert run(exe, SMT8, REPLAY_CORE="1")[0] == others
 
 
 def test_submit_apart_off_keeps_them_on_the_replay_processor(exe: Path) -> None:

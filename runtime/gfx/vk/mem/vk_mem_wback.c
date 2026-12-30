@@ -246,13 +246,13 @@ void vk_mem_gpu_pending(uint64_t addr, uint64_t size) {
     snew[nsnew] = (SRange){.lo = addr, .hi = addr + size, .fence = vk_exec_recording_fence(), .part = late ? S_LATE : s_part,
                            .pool = r, .base = base, .merge = r && r->smap, .late = (uint8_t)late, .tnote = qpc()};
     __atomic_store_n(&nsnew, nsnew + 1, __ATOMIC_RELEASE);
-    plat_mutex_unlock(&touch_lock);
+    int wake = 0;
     if (r && r->smap && early_mode > 0 && !__atomic_load_n(&want_new, __ATOMIC_RELAXED)) {
         __atomic_store_n(&want_new, 1, __ATOMIC_RELAXED);
-        plat_mutex_lock(&touch_lock);
-        plat_cond_signal(&touch_cv);
-        plat_mutex_unlock(&touch_lock);
+        wake = touch_waker();
     }
+    plat_mutex_unlock(&touch_lock);
+    touch_signal(wake);
 }
 
 void vk_gpu_written(uint64_t addr, uint64_t size) {

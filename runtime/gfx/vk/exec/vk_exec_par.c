@@ -1584,9 +1584,7 @@ static void send_ready(int wait) {
         // less: an op cut at a chunk's start counts in it)
         int nx = P.sent < __atomic_load_n(&P.avail, __ATOMIC_ACQUIRE);
         vk_sync_split_cover(nx && P.ch[P.sent].op0 ? P.ch[P.sent].op0 - 1 : 0);
-        vk_mem_shadow_part(1);   // MKW_SHADOW_AHEAD: the submission's last part comes later (vk_sync_submit)
         P.ex->cb = vk_sync_split_with(cbs, P.sent - from);
-        vk_mem_shadow_part(0);
         if (!wait) return;
     }
 }

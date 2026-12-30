@@ -410,8 +410,6 @@ void vk_sync_split_cover(uint64_t ops);   // the next part's commands hold its s
 // which copies the bytes back into guest memory before telling the texture cache (vk_guest_written).
 void vk_mem_shadow_sync(uint64_t fence, int last);   // fence: the submission it is for (later parts skip pools synced
                                                      // for it); last: its last part
-void vk_mem_shadow_ahead(uint64_t fence);  // MKW_SHADOW_AHEAD: a large submission begins: the last one's pools are synced early
-void vk_mem_shadow_part(int on);           // the syncs until 0 leave the pools only expected so far (more parts follow)
 extern uint64_t vk_replay_submit;          // the submit number the replay thread is recording (vk_mem_capture.c)
 // What backs addr for the CPU's writes (diagnosis): 0 no pool, 1 imported (the GPU reads guest memory), 2 a shadow
 // synced from guest memory, 3 a shadow on the capture list not covered yet, 4 a shadow fed by submit captures.

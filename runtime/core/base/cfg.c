@@ -718,7 +718,6 @@ static const CfgRow rows[] = {
     K("SEQ_UNTIL"),
     K("SEQ_WATCH"),
     K("SHADOW"),
-    K("SHADOW_AHEAD"),   // vk_mem_shadow.c: the last large submission's pools synced as the next begins
     K("SHADOW_AUTO_RUNS"),
     K("SHADOW_CACHED"),
     K("SHADOW_CPU_GEN"),
@@ -822,6 +821,7 @@ static const CfgRow rows[] = {
     K("TEX_WB_PRE"),
     K("THREAD_NAMES"),
     K("TL_ROWS"),
+    K("TOUCH_WAKE"),   // vk_mem_shadow.c: the early shadow thread is signalled once a sleep, with its lock free
     K("TRACE_3D"),
     K("TRACE_ADDR"),
     K("TRACE_BINDS"),
