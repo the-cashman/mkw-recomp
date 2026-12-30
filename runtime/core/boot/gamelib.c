@@ -35,6 +35,19 @@ void rt_gamelib_exit(void) {
 }
 
 // The library in the selected game folder, its tables if they suit this runtime; why not in *why.
+// MKW_GAMELIB_HUGE=N[,N...]: the first N MiB of each build's code (the library's, then those of MKW_GAMELIB_B) on 2 MiB
+// pages; the hot functions come first (build.py hot_first). 0: as mapped from the file.
+static void huge_pages(const void *code) {
+    static int build;
+    const char *e = cfg_get("MKW_GAMELIB_HUGE");
+    for (int i = build++; e && i > 0; i--) e = strchr(e, ',') ? strchr(e, ',') + 1 : NULL;
+    double mib = e ? atof(e) : 0;
+    if (mib <= 0) return;
+    uint64_t t0 = plat_now_ns(), got = plat_code_huge(code, (uint64_t)(mib * 1048576));
+    rt_log("gamelib: build %d: %.0f MiB of code on 2 MiB pages (%.0f asked), %.0f ms", build - 1, got / 1048576.0, mib,
+           (plat_now_ns() - t0) / 1e6);
+}
+
 static const RtGame *load_library_at(const char *path, const char **why) {
     *why = "the game files are not set up";
     if (!plat_file_exists(path)) return NULL;
@@ -51,6 +64,7 @@ static const RtGame *load_library_at(const char *path, const char **why) {
 #endif
     if (*why) return NULL;
     note_profile(lib);
+    huge_pages((const void *)(uintptr_t)entry);
     // Read ahead, or each page of the 270 MB library comes from the disk the first time it is run, behind what a load
     // reads: with nothing cached, game threads stood still for 100-500 ms at a time, five times a run. GTX 1050 Ti PC,
     // SATA SSD, alternated: worst frame of the race load 702, 819 and 362 ms without it, 205 and 231 with it (25/12/2026).
