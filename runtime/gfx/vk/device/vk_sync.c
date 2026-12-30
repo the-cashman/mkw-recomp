@@ -57,8 +57,8 @@ static uint64_t part_val;     // newest part value submitted
 static uint64_t wb_waits, wb_skips, wb_ns;   // sub_lock: parts that waited since the last log, waits already
                                              // satisfied, time waited
 
-static void wb_wait(uint64_t fence) {   // sub_lock held, before the queue lock
-    uint64_t need = vk_mem_wb_need_take(fence);
+static void wb_wait(uint64_t fence, int last) {   // sub_lock held, before the queue lock; last: the submission's last part
+    uint64_t need = vk_mem_wb_need_take(fence, last);
     if (!need) return;
     if (need <= vk_sync_game_done()) {   // (the write-backs are the game's side effects)
         wb_skips++;
@@ -95,6 +95,7 @@ static uint64_t gdone;            // newest value whose game side effects ran (>
 static struct { uint64_t fence, part; } cuts[CUTS];   // the part value the cut of fence waits for
 static uint64_t gempty[CUTS];     // submissions of the game with nothing in them: done for it with the one before
 static uint64_t cut_part;         // sub_lock: the submission being recorded was cut after this part; 0 not, or called off
+static int cut_split;             // sub_lock: the split being made is the cut
 static _Thread_local int from_game;   // vk_sync_game_submit: the submission is one of the game's, not a present's
 
 // MKW_SUBMIT_THREAD (default 1; "ab" in the B blocks only): a part's vkQueueSubmit2 (vk_sync_split_with) is not made
@@ -349,6 +350,9 @@ static void completion_main(void *arg) {
                     run_due(&gqueue, want);
                     cut_running = 0;
                     game_reached(want);
+                    plat_mutex_unlock(&st_lock);
+                    mem_early_part_wake();
+                    plat_mutex_lock(&st_lock);
                 } else {
                     cuts[want % CUTS].fence = 0;   // a stuck GPU: the wait below reports it
                 }
@@ -417,6 +421,7 @@ static void completion_main(void *arg) {
             game_reached(reached);
             plat_cond_broadcast(&cv_done);
             plat_mutex_unlock(&st_lock);
+            mem_early_part_wake();
             if (vk_tl_on() > 0) cb_log(reached - was);
             vk_mem_collect_try();
             plat_mutex_lock(&st_lock);
@@ -499,7 +504,12 @@ static CmdSlot *take_slot(VkCtx *c, uint64_t fence) {
 // First brings the shadow storage up to date with the CPU's writes, which needs no command buffer.
 static uint64_t fe_waits, fe_ns;   // sub_lock: MKW_FENCE_EARLY's waits before a shadow copy, since the last log
 
-static VkCommandBuffer prologue(VkCtx *c, uint64_t fence) {
+static VkCommandBuffer prologue(VkCtx *c, uint64_t fence, int last) {
+    // The write-back this part must wait for comes before its merge bases (vk_mem_shadow_sync), which are the shadow's
+    // bytes as the part finds them: taken while the earlier writer still ran (only with the game ahead of the GPU), they
+    // lacked its bytes, and this submission's write-back took guest memory, which had them by then, for the CPU's and
+    // left it a frame old.
+    if (mem_early_part_on() > 0) wb_wait(fence, last);
     // MKW_FENCE_EARLY: the game was told a fence was done once recorded and may now rewrite what that GPU work still
     // reads; the copy into shadow storage that would carry those writes waits for it. As wb_wait, under sub_lock: the
     // completion thread does not take it.
@@ -514,7 +524,7 @@ static VkCommandBuffer prologue(VkCtx *c, uint64_t fence) {
         vk_sync_fence_wait(rel, 2000000000ull);
         fe_waits++, fe_ns += kern_now_ns() - t0;
     }
-    vk_mem_shadow_sync(fence);   // shadow storage: the CPU's writes go in before the part is submitted
+    vk_mem_shadow_sync(fence, last);   // shadow storage: the CPU's writes go in before the part is submitted
     if (!vk_mem_mirror_pending()) return VK_NULL_HANDLE;
     int i = claim_slot(c, fence);   // before reading slots: the claim may move it
     VkCommandBuffer cb = slots[i].cb;
@@ -577,7 +587,9 @@ VkCommandBuffer vk_sync_split(void) { return vk_sync_split_with(NULL, 0); }
 // The part sent now ends what the game waits for of the submission; called off when the rest turns out to write
 // something else the game may read (vk_sync_cut_cancel).
 VkCommandBuffer vk_sync_cut(void) {
+    cut_split = 1;
     VkCommandBuffer cb = vk_sync_split_with(NULL, 0);
+    cut_split = 0;
     cut_part = part_val;
     return cb;
 }
@@ -615,7 +627,7 @@ static int early_part(VkCtx *c, VkCommandBuffer *cb, uint64_t *pages) {
     int on = mem_early_part_on();
     if (!ops || on <= 0 || !RT_KNOB_ON(on)) return 0;   // "ab": the A blocks' parts publish nothing
     static int set;
-    if (!set) set = 1, mem_early_set_part(part_wait_ns, gpu_wait_ns);   // before the first value is published
+    if (!set) set = 1, mem_early_set_part(part_wait_ns, gpu_wait_ns, vk_mem_shadow_on() ? vk_mem_wb_page : NULL);   // before the first value is published
     int n = mem_early_part_pages(pages, EARLY_MAX, cur_fence), k = 0;
     for (int i = 0; i < n; i++)   // the cheap test first: most parts hold no candidate's last write
         if (vk_exec_early_final(cur_fence, pages[i], pages[i] + 0x1000, ops)) pages[k++] = pages[i];
@@ -689,9 +701,9 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
     vk_queue_unlock();
     vk_upload_flush(0);   // the uploads this part asked for precede it in queue order
     simtrace("su", cur_fence, 0, 0);   // MKW_SIMTRACE: uploads flushed
-    VkCommandBuffer pro = prologue(c, cur_fence);
+    VkCommandBuffer pro = prologue(c, cur_fence, cut_split);
     simtrace("sq", cur_fence, 0, 0);   // prologue made
-    uint64_t epages[EARLY_MAX];
+    uint64_t epages[EARLY_MAX], cover = split_cover;
     VkCommandBuffer ecb;
     int nep = early_part(c, &ecb, epages);   // after the prologue: it records the bases the early merges read
     if (ss) q1 = kern_now_ns(), ss_ns[SS_SPLIT_PRO] += q1 - q0, q0 = q1;
@@ -709,7 +721,7 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
                         .pCommandBufferInfos = pro ? cbi : cbi + 1};
     VkSemaphoreSubmitInfo sig[2] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = part_sem,
                                      .value = part_val + 1, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
-    wb_wait(cur_fence);
+    wb_wait(cur_fence, cut_split);
     simtrace("s1", cur_fence, 0, 0);   // MKW_SIMTRACE: past the write-back wait
     vk_queue_lock();
     simtrace("s2", cur_fence, 0, 0);   // holding the queue
@@ -731,6 +743,9 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
     }
     if (ss) ss_ns[SS_SPLIT_SUBMIT2] += kern_now_ns() - k0, ss_splits++;
     vk_queue_unlock();
+    if (mem_early_logging())   // MKW_EARLY_LOG
+        rt_log("elog part %llu fence %llu part %llu ops %llu chunks %d prologue %d", (unsigned long long)kern_now_ns(),
+               (unsigned long long)cur_fence, (unsigned long long)(part_val + 1), (unsigned long long)cover, nextra, pro != 0);
     if (vk_sim_on()) vk_sim_part();
     for (int i = 0; i < nep; i++) mem_early_part_pub(epages[i], cur_fence, part_val + 1);   // MKW_EARLY_PART
     vk_mem_note_submit(++part_val);   // objects destroyed from here on may be in use by the part just submitted
@@ -813,7 +828,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     vk_queue_unlock();
     vk_upload_flush(0);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_UPLOAD] += q1 - q0, q0 = q1;
-    VkCommandBuffer pro = prologue(c, fence);
+    VkCommandBuffer pro = prologue(c, fence, 1);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_PROLOGUE] += q1 - q0, q0 = q1;
     s = &slots[cur_slot];
     VkCommandBufferSubmitInfo cbi[2] = {{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = pro},
@@ -826,7 +841,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
                         .commandBufferInfoCount = (pro ? 1u : 0u) + (recorded ? 1u : 0u),
                         .pCommandBufferInfos = pro ? cbi : cbi + 1, .signalSemaphoreInfoCount = 3,
                         .pSignalSemaphoreInfos = sig};
-    wb_wait(fence);
+    wb_wait(fence, 1);
     vk_queue_lock();
     VkSparseOrder so = vk_sparse_order(fence, 1);   // sparse binds made for it, behind every earlier submission
     VkSemaphoreSubmitInfo bw = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.wsem, .value = so.wait,

@@ -407,7 +407,8 @@ void vk_sync_split_cover(uint64_t ops);   // the next part's commands hold its s
 // Shadow storage (vk_memory.c): vk_sync.c calls vk_mem_shadow_sync right before each submit; the replay notes every GPU
 // write into CPU-visible memory at record time (vk_mem_gpu_pending) and reports it at the fence with vk_gpu_written,
 // which copies the bytes back into guest memory before telling the texture cache (vk_guest_written).
-void vk_mem_shadow_sync(uint64_t fence);   // fence: the submission it is for (later parts skip pools synced for it)
+void vk_mem_shadow_sync(uint64_t fence, int last);   // fence: the submission it is for (later parts skip pools synced
+                                                     // for it); last: its last part
 void vk_mem_shadow_ahead(uint64_t fence);  // MKW_SHADOW_AHEAD: a large submission begins: the last one's pools are synced early
 void vk_mem_shadow_part(int on);           // the syncs until 0 leave the pools only expected so far (more parts follow)
 extern uint64_t vk_replay_submit;          // the submit number the replay thread is recording (vk_mem_capture.c)
@@ -801,8 +802,7 @@ void vk_texture_storage_census_log(void);   // how many images were ever bound a
 uint64_t vk_texture_last_write(const tex_t *t);    // timeline value of the newest submission recorded to write it; 0: none
 size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint64_t row, uint64_t img);   // bytes ReadTexels spans; 0 for a bad region
 int vk_texture_small_dirty(void);                   // a small or pitch mirrored target holds GPU texels its storage lacks
-int vk_texture_small_cut(VkCommandBuffer cb, uint64_t fence);   // their texels copied out in cb, to storage with fence's
-                                                             // side effects (MKW_FENCE_CUT); the commands recorded
+int vk_texture_wb_prerecord(VkCommandBuffer cb, uint64_t fence, int cut);   // MKW_TEX_WB_PRE: their copies, at a submission's end or cut
 uint64_t vk_texture_small_fence(uint64_t fence);   // the newest work up to fence such a target waits for, 0 none
 void vk_texture_write_back_small(uint64_t fence);   // writes those rendered by work up to fence back to storage
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written);   // vk_dump
@@ -869,7 +869,10 @@ void vk_sync_cut_cancel(void);             // the submission being recorded: it 
 uint64_t vk_sync_cut_rest_ns(void);        // in a side effect run at a cut: how long the GPU's rest took the last time
 extern int vk_exec_tail;                   // replay thread: recording what comes after the cut
 uint64_t vk_sync_fence_queued(void);       // newest value with a part on the GPU queue
-uint64_t vk_mem_wb_need_take(uint64_t fence);   // MKW_WB_ORDER: the earlier value whose write-back the part waits for
+uint64_t vk_mem_wb_need_take(uint64_t fence, int last);   // MKW_WB_ORDER: the earlier value whose write-back the part
+                                                         // waits for; last: the merges of the submission's mirrors too
+void vk_mem_late_send(const uint64_t (*r)[2], int n, uint64_t fence);   // those merges, n guest ranges, go with it
+int vk_mem_wb_page(uint64_t page, uint64_t fence);   // MKW_EARLY_PART: the page as fence's part left it, to the game
 // vk_timeline.c (MKW_TRACE_TL=1, a measurement): each frame's submissions on one clock, a line every 600 frames.
 int vk_tl_on(void);
 void vk_tl_sub(uint64_t f);                              // the game submitted value f (under the replay queue lock)

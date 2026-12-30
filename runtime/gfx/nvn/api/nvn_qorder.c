@@ -390,6 +390,8 @@ static void log_line(void) {
     st_ns = st_lock_ns = st_close_ns = st_out_ns = st_piece_bytes = 0;
 }
 
+int nvn_qorder_opened;   // the submit's lock: the held submission began an episode; the others' work goes with that one
+
 int nvn_qorder_submit(const void *queue, const uint64_t *handles, int n, void **fe) {
     int m = mode(), held = 0, perf = (rt_trace & RT_TRACE_PERF) != 0;
     uint64_t t0 = perf ? kern_now_ns() : 0;
@@ -441,6 +443,7 @@ int nvn_qorder_submit(const void *queue, const uint64_t *handles, int n, void **
         held = was_open || nruns;
         if (held) {
             if (!was_open) st_episodes++;
+            nvn_qorder_opened = !was_open;
             st_held++;
             if (!nruns) {
                 // This submit closed an already-open episode: slots[0] gets the ordered stream and this submit's own

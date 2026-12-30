@@ -213,7 +213,22 @@ static int spend_old(uint64_t a, uint64_t b) {
 }
 
 // A pending write that keeps the CPU's bytes out of the shadow: one of a part already submitted, or any without merge.
-static int spend_blocks(const SRange *e) { return !e->merge || e->part != s_part; }
+// The GPU has been sent nothing that changes the shadow under e: its part is being recorded, or its bytes come with a
+// merge in a later one (S_LATE).
+static int spend_unsent(const SRange *e) { return e->part == s_part || e->part == S_LATE; }
+static int spend_blocks(const SRange *e) { return !e->merge || !spend_unsent(e); }
+
+// shadow_lock held, the game ahead of the GPU (MKW_FENCE_EARLY): 1 when [lo, hi) holds bytes the shadow does not.
+static int cpu_newer(const PoolRec *r, uint64_t lo, uint64_t hi, const uint8_t *src) {
+    uint8_t g[4096];
+    for (uint64_t x = lo, y; x < hi; x = y) {
+        y = (x & ~0xfffull) + 0x1000 < hi ? (x & ~0xfffull) + 0x1000 : hi;
+        if (!src && mem_trapped(x)) continue;
+        if (!src) mem_copy_out(g, x, y - x);
+        if (memcmp(src ? src + (x - lo) : g, r->smap + (x - r->import_lo), y - x)) return 1;
+    }
+    return 0;
+}
 
 // shadow_lock held: [lo, hi) merged in by bytes when every blocking pending write over it has a base; 0: skipped.
 static int shadow_merge(PoolRec *r, uint64_t lo, uint64_t hi, const uint8_t *src) {
@@ -221,6 +236,13 @@ static int shadow_merge(PoolRec *r, uint64_t lo, uint64_t hi, const uint8_t *src
     uint8_t *bases[MAXB];
     uint64_t blo[MAXB];
     int n = 0;
+    // The merge goes by what the GPU changed, so it comes after that submission's GPU work: its bytes landing after the
+    // CPU's, written once the game was told it had finished, would pass for the later ones. A race never gets here
+    // (24 karts, 0 bytes merged in): the game keeps what it writes apart from what the GPU writes.
+    uint64_t f = 0;
+    for (int j = 0; j < nspend && race_on == 2; j++)
+        if (spend[j].lo < hi && spend[j].hi > lo && spend_blocks(&spend[j]) && spend[j].fence > f) f = spend[j].fence;
+    if (f && f < sync_fence && f > vk_sync_game_done() && cpu_newer(r, lo, hi, src)) race_wait(f);
     for (int j = 0; j < nspend; j++) {
         const SRange *e = &spend[j];
         if (e->lo >= hi || e->hi <= lo || !spend_blocks(e)) continue;
@@ -246,7 +268,7 @@ static int shadow_merge(PoolRec *r, uint64_t lo, uint64_t hi, const uint8_t *src
 static void base_follow(PoolRec *r, uint64_t a, uint64_t b) {
     for (int i = 0; i < nspend; i++) {
         const SRange *e = &spend[i];
-        if (e->part != s_part || !e->mbase || e->lo >= b || e->hi <= a) continue;
+        if (!spend_unsent(e) || !e->mbase || e->lo >= b || e->hi <= a) continue;
         uint64_t lo = e->lo > a ? e->lo : a, hi = e->hi < b ? e->hi : b;
         if (e->lazy) {   // the base's pages there into its buffer first; the check copy follows too
             lazy_materialize(e->lazy, lo, hi);
@@ -414,7 +436,7 @@ static void sync_pools(PoolRec **rs, int n, uint64_t fence, uint64_t sub) {
 // shadow_lock held: the base of spend[i], the shadow's bytes now (s_based and s_nobase count it). Once: a range over
 // MERGE_MAX has none, and each early look retaking it brought n_want to 0 and ended early_bases before the ranges after
 // it (ebn1: ~400 such takes and ~300 MiB of bases left to the sync before the submit per 60 frames).
-static void take_base(int i) {
+void take_base(int i) {
     SRange *e = &spend[i];
     e->btried = 1;
     // Lazy (MKW_LAZY_BASE) when no pending write of another part is over it: its GPU bytes would be in the shadow and
@@ -451,12 +473,12 @@ static void early_bases(void) {   // shadow_lock held
     int any = RT_KNOB_ON(any_mode);
     for (int i = 0; i < nspend && n_want; i++) {
         const SRange *e = &spend[i];
-        if (e->part != s_part || !e->merge || e->btried || !e->pool ||
+        if (!spend_unsent(e) || !e->merge || e->btried || !e->pool ||
             (!any && (e->pool->ssub != e->fence || e->pool->stouched)))
             continue;
         int other = 0;
         for (int j = 0; j < nspend && !other; j++)
-            if (spend[j].part != s_part && spend[j].lo < e->hi && spend[j].hi > e->lo)
+            if (!spend_unsent(&spend[j]) && spend[j].lo < e->hi && spend[j].hi > e->lo)
                 other = spend[j].lo == e->lo && spend[j].hi == e->hi ? 2 : 1;
         if (other) {
             spend[i].eother = (uint8_t)other;
@@ -529,7 +551,7 @@ static int touched_take(void) {
     return n;
 }
 
-void vk_mem_shadow_sync(uint64_t fence) {
+void vk_mem_shadow_sync(uint64_t fence, int last) {
     if (!__atomic_load_n(&shadow_live, __ATOMIC_ACQUIRE)) return;
     uint64_t t0 = qpc();
     __atomic_add_fetch(&sync_wants, 1, __ATOMIC_ACQ_REL);
@@ -567,6 +589,9 @@ void vk_mem_shadow_sync(uint64_t fence) {
     spend_take_locked();
     uint64_t part = s_part++;
     plat_mutex_unlock(&touch_lock);
+    if (last)   // the merges go with this part (vk_mem_mirror_end)
+        for (int i = 0; i < nspend; i++)
+            if (spend[i].part == S_LATE && spend[i].fence == fence) spend[i].part = part;
     for (int i = 0; i < nspend; i++)
         if (spend[i].part == part && spend[i].merge && !spend[i].btried) {
             int why = 2;
@@ -584,6 +609,8 @@ void vk_mem_shadow_sync(uint64_t fence) {
         }
     s_t_base += qpc() - t1;
     n_want = n_early_base = 0;
+    for (int i = 0; i < nspend && !last; i++)   // the ranges a later part sends
+        if (spend[i].part == S_LATE) n_want += !spend[i].btried, n_early_base += spend[i].mbase != NULL;
     if (lost_on > 0) lost_check();
     s_ticks += qpc() - t0;
     plat_mutex_unlock(&shadow_lock);
