@@ -891,7 +891,7 @@ void vk_exec_chunk_begin(VkExec *ex, const VkImage *seen_depth, int nseen) {
     ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1;
     ex->pend_clr_mask = 0;
     ex->nfbl = 0, ex->fbl_mask = 0, ex->fb_dirty = 0, ex->fb_fs = NULL, ex->dopt_img = VK_NULL_HANDLE;
-    dc_drop("a chunk"), DC.seen = seen_depth, DC.nseen = nseen;
+    dc_drop("a chunk"), DC.seen = seen_depth, DC.nseen = nseen, DC.carried = 0;
     x_cur = ex;
     vk_st_eye = ex->eye;
     vk_exec_draw_thread();
@@ -899,9 +899,17 @@ void vk_exec_chunk_begin(VkExec *ex, const VkImage *seen_depth, int nseen) {
     vk_exec_sec_chunk(1);
 }
 
+void vk_exec_chunk_layers(const VkExecLayers *l) {
+    if (l->pending) DC.img = l->img, DC.pending = l->pending, DC.depth = l->depth, DC.carried = 1;
+}
+
+static _Thread_local VkExecLayers dc_left;   // what the chunk ended last left
+VkExecLayers vk_exec_chunk_layers_left(void) { return dc_left; }
+
 void vk_exec_chunk_end(VkExec *ex) {
     if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
     vk_exec_pass_end(ex);
+    dc_left = DC.pending ? (VkExecLayers){DC.img, DC.pending, DC.depth} : (VkExecLayers){0};
     vk_exec_sec_chunk(0);
     if (ex->recorded) vk_exec_barrier(ex);
     views_release(ex);
@@ -909,7 +917,7 @@ void vk_exec_chunk_end(VkExec *ex) {
     ex->views = NULL, ex->cap_views = 0;
     x_cur = x_here_ex;   // the replay thread goes back to X (vk_exec_record), a chunk thread to none
     vk_st_eye = x_here_ex ? x_here_ex->eye : 0;
-    DC.seen = NULL, DC.nseen = 0, dc_drop("a chunk");
+    DC.seen = NULL, DC.nseen = 0, DC.carried = 0, dc_drop("a chunk");
 }
 
 // MKW_TRACE=perf: the submissions of one frame in 120, logged at its present: when each began recording after the
@@ -999,10 +1007,16 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     const uint64_t *game = handles;   // the game's recordings; with 3D the replay follows more (vk_stereo.c)
     int ngame = n;
     handles = vk_st_plan(ex, handles, &n);
-    if (n) vk_mem_mirror_begin(), simtrace("m0", fence, 0, 0), vk_usnap_begin(game, ngame, fence);
+    if (pt_on < 0) pt_on = vk_pt_on();
+    if (n) {
+        vk_mem_mirror_begin();
+        simtrace("m0", fence, 0, 0);
+        int ahead = !vk_sim_on() && vk_exec_par_ahead(ex, handles, n, (op_timing > 0 && !par_draw_times()) || pt_on > 0);
+        if (ahead) vk_mem_shadow_ahead(fence);
+        vk_usnap_begin(game, ngame, fence, ahead);
+    }
     if (n) simtrace("ub", fence, 0, 0);   // MKW_SIMTRACE: the mirror and uniform snapshot of the submit are made
     if (sd_t0) sd_b = kern_now_ns() - sd_b;
-    if (pt_on < 0) pt_on = vk_pt_on();
     if (pt_on > 0 && n) vk_pt_submit_begin(ex->cb);
     if (op_timing > 0) op_tsc[OPX_BEGIN] += plat_cycles() - b0, op_cnt[OPX_BEGIN]++;
     for (int i = 0; i < n; i++)
