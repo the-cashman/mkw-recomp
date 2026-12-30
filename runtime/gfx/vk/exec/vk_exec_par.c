@@ -1302,6 +1302,7 @@ static void chunk_record(int k, int t, int again) {
     vkEndCommandBuffer(c->cb);
     if (t) vk_exec_draw_timing_chunk();   // MKW_REPLAY_PAR_DRAW_TIMES: its stage times, apart from the replay thread's
     vk_mem_count_flush();   // MKW_COUNT_LOCAL: this chunk's census counts
+    vk_tmp_count_flush();   // and its scene draws
     vk_exec_cond_use(NULL, 0);
     vk_completion_defer(NULL);
     vk_exec_frame_cur = &vk_exec_frame_all;
