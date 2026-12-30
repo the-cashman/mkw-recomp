@@ -196,7 +196,7 @@ static void script_load_quick(const char *mode) {
         snprintf(line, sizeof line, "%s", lines[i]);
         if (script_parse(line, i + 1, &e) > 0) script_add(&e);
     }
-    if (gp && cfg_bool("MKW_SELF_DRIVE")) {
+    if (gp && rt_knob("SELF_DRIVE", "0") == 1) {
         char line[64];
         ScriptEv e;
         snprintf(line, sizeof line, "%s", quick_items);
