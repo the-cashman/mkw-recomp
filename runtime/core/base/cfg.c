@@ -836,6 +836,7 @@ static const CfgRow rows[] = {
     K("USNAP_AT_SUBMIT"),
     K("USNAP_CMP"),
     K("USNAP_CMP_X"),
+    K("USNAP_COLLECT_PAR"),   // vk_usnap.c: the uniform ranges of a large submission collected on several threads
     K("USNAP_DEDUP"),
     K("USNAP_EXT"),
     K("USNAP_PAR"),

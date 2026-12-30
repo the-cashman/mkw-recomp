@@ -197,17 +197,18 @@ static int usnap_hot(uint64_t addr, uint64_t size) {
 // without the copies (Ryzen 5 5600X, 27/12/2026). The table holds where in v a range of that hash went last and is
 // checked against v itself, so nothing has to be cleared between submissions; a range it lost is only added twice.
 #define SEEN_BITS 12
-static void collect_add(RngVec *v, uint64_t addr, uint64_t size) {
+static void range_add(RngVec *v, uint64_t lo, uint64_t hi) {
     static _Thread_local uint32_t seen[1 << SEEN_BITS];
     static int mode = -1;
-    if (!addr || !size) return;
     if (mode < 0) mode = rt_knob("USNAP_DEDUP", "1");
-    uint64_t lo = addr & ~(uint64_t)(ALIGN - 1), hi = addr + (size < MAX_RANGE ? size : MAX_RANGE);
     uint32_t *at = &seen[(lo / ALIGN ^ hi << 20) * 0x9E3779B97F4A7C15ull >> (64 - SEEN_BITS)];
     if (*at < (uint32_t)v->n && v->r[*at].lo == lo && v->r[*at].hi == hi && RT_KNOB_ON(mode)) return;
     if (v->n == v->cap) v->r = grow(v->r, &v->cap, sizeof *v->r);
     *at = (uint32_t)v->n;
     v->r[v->n++] = (Rng){lo, hi};
+}
+static void collect_add(RngVec *v, uint64_t addr, uint64_t size) {
+    if (addr && size) range_add(v, addr & ~(uint64_t)(ALIGN - 1), addr + (size < MAX_RANGE ? size : MAX_RANGE));
 }
 
 // Vertex buffers go into the snapshot from CPU_UNCACHED pools (the game's per-frame ring: 0.3 MiB of vertex ranges a
@@ -272,6 +273,89 @@ void usnap_collect(RngVec *v, const op_hdr *h, int depth) {
         collect_op(v, h->op, a);
         h = nvn_op_next(h);
     }
+}
+
+// MKW_USNAP_COLLECT_PAR (default 0; 1; "ab"): a large submission's ranges collected on several threads. No chunk can start
+// before the snapshot's layout is known, and collecting was most of that wait: 0.33 of 0.63 ms from the replay's start
+// in the first 10 s of a 24-kart Grand Prix (chain-smoo, 30/12/2026), 0.2 of it looking at the bindings. One thread goes over the ops'
+// headers and notes stretches of them that follow each other in memory (no jump or call inside); the stretches are looked at
+// in slices of about as many ops each. The list then holds the same set of ranges as the serial walk's, in another
+// order, and it is sorted next.
+#define PIECE_OPS 1024     // ops a stretch has at most
+#define PAR_OPS 6000       // ops a slice has at least
+#define COLLECT_SLICES 6
+typedef struct { const op_hdr *h; uint32_t n; } Piece;
+static struct {
+    Piece *p;
+    int n, cap;
+    uint64_t ops;
+    int from[COLLECT_SLICES + 1];   // the pieces of each slice
+    RngVec v[COLLECT_SLICES];
+} CP;   // (one snapshot is made at a time, as with U)
+
+static void piece_add(const op_hdr *h, uint32_t n) {
+    if (!n) return;
+    if (CP.n == CP.cap) CP.p = grow(CP.p, &CP.cap, sizeof *CP.p);
+    CP.p[CP.n++] = (Piece){h, n}, CP.ops += n;
+}
+
+static void pieces(const op_hdr *h, int depth) {   // usnap_collect's walk, the ops only counted
+    const op_hdr *from = h;
+    uint32_t n = 0;
+    for (;;) {
+        if (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_)
+            rt_fatal("vk_usnap: corrupt command record at %p: op %u size %u", (const void *)h, h->op, h->size);
+        const void *a = nvn_op_payload(h);
+        if (h->op == OP_END) break;
+        if (h->op == OP_JUMP) {
+            piece_add(from, n), n = 0;
+            from = h = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target;
+        } else if (h->op == OP_CALL && depth < CALL_DEPTH) {
+            piece_add(from, n), n = 0;
+            pieces(nvn_op_first(((const p_jump *)a)->target), depth + 1);
+            from = h = nvn_op_next(h);
+        } else {
+            h = nvn_op_next(h);
+            if (++n == PIECE_OPS) piece_add(from, n), n = 0, from = h;
+        }
+    }
+    piece_add(from, n);
+}
+
+static void collect_pieces(RngVec *v, int from, int to) {
+    for (int i = from; i < to; i++) {
+        const op_hdr *h = CP.p[i].h;
+        for (uint32_t k = 0; k < CP.p[i].n; k++, h = nvn_op_next(h)) collect_op(v, h->op, nvn_op_payload(h));
+    }
+}
+
+static void collect_slice(void *ctx, uint32_t k) {
+    (void)ctx;
+    CP.v[k].n = 0;
+    collect_pieces(&CP.v[k], CP.from[k], CP.from[k + 1]);
+}
+
+static void collect_par(RngVec *v, const uint64_t *handles, int n) {
+    CP.n = 0, CP.ops = 0;
+    for (int i = 0; i < n; i++)
+        if (handles[i]) pieces(nvn_op_first(handles[i]), 0);
+    int want = tex_par_threads(), ns = 0;
+    if (want > COLLECT_SLICES) want = COLLECT_SLICES;
+    if ((uint64_t)want > CP.ops / PAR_OPS) want = (int)(CP.ops / PAR_OPS);
+    if (want < 2) {
+        collect_pieces(v, 0, CP.n);
+        return;
+    }
+    uint64_t at = 0;
+    CP.from[0] = 0;
+    for (int i = 0; i < CP.n && ns < want - 1; i++) {
+        at += CP.p[i].n;
+        if (at >= CP.ops * (uint64_t)(ns + 1) / (uint64_t)want) CP.from[++ns] = i + 1;
+    }
+    if (CP.from[ns] < CP.n) CP.from[++ns] = CP.n;
+    tex_par_for((uint32_t)ns, collect_slice, NULL);
+    for (int k = 0; k < ns; k++)
+        for (int i = 0; i < CP.v[k].n; i++) range_add(v, CP.v[k].r[i].lo, CP.v[k].r[i].hi);
 }
 
 static int by_lo(const void *a, const void *b) {
@@ -716,8 +800,12 @@ void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence, int apart) {
 static int snap_full(const uint64_t *handles, int n, uint64_t fence, UsnapTake *take, int apart) {
     uint64_t t0 = kern_now_ns();
     U.col.n = 0;
-    for (int i = 0; i < n; i++)
-        if (handles[i]) usnap_collect(&U.col, nvn_op_first(handles[i]), 0);
+    static int cpar = -1;
+    if (cpar < 0) cpar = rt_knob("USNAP_COLLECT_PAR", "0");
+    if (RT_KNOB_ON(cpar)) collect_par(&U.col, handles, n);
+    else
+        for (int i = 0; i < n; i++)
+            if (handles[i]) usnap_collect(&U.col, nvn_op_first(handles[i]), 0);
     uint64_t sa, sn;
     for (int i = 0; vk_st_planned() && vk_st_buffer(i, &sa, &sn); i++) collect_add(&U.col, sa, sn);
     simtrace("u1", fence, (uint64_t)U.col.n, 0);   // MKW_SIMTRACE: the submission's uniform ranges collected
