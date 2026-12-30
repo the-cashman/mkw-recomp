@@ -792,7 +792,6 @@ static const CfgRow rows[] = {
     K("TEXPRE_MAX_MIB"),
     K("TEXPRE_RECORD"),
     K("TEXPRE_WRITEBACK"),
-    K("TEX_APART"),
     K("TEX_CHECKED"),
     K("TEX_DROP"),
     K("TEX_DUP"),

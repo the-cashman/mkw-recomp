@@ -439,12 +439,6 @@ static void late_note(int id, const TexSlot *s) {
 
 // Caller holds tex_lock then slots_lock (vk_texture_lock): slot tables and by_key / by_addr / make_fresh.
 const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view) {
-    // MKW_TEX_APART (vk_tex_apart.c): a new texture is made with both locks let go, and the slot looked up again. Twice:
-    // after a wait for another thread's that failed, this one tries itself; then with the locks held.
-    for (int i = 0; i < 2 && id >= 0 && id < ntslots && tslots[id].used; i++) {
-        const TexSlot *q = &tslots[id];
-        if ((q->ce && q->cgen == agen[sinfo[id] & 0xffff]) || !tex_apart(&q->t)) break;
-    }
     if (id < 0 || id >= ntslots || !tslots[id].used) { unresolved_note(id, NULL); return NULL; }
     TexSlot *s = &tslots[id];
     if (vk_tex_reg_limit && (int32_t)((uint32_t)(sinfo[id] >> 16) - vk_tex_reg_limit) > 0) late_note(id, s);

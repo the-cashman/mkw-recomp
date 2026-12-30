@@ -366,12 +366,8 @@ static int is_sheet(uint64_t addr, const uint8_t *lin, uint32_t row) {
     return 0;
 }
 
-int glyphs_may_be(int format, uint32_t w, uint32_t h) {
-    return (format == FMT_RGBA8 || format == FMT_RGBA8_SRGB) && w == SHEET && h == SHEET;
-}
-
 int glyphs_apply(uint64_t addr, int format, uint32_t w, uint32_t h, uint8_t *lin, uint32_t row, uint32_t *gen) {
-    if (!glyphs_may_be(format, w, h) || row < SHEET * 4) return 0;
+    if ((format != FMT_RGBA8 && format != FMT_RGBA8_SRGB) || w != SHEET || h != SHEET || row < SHEET * 4) return 0;
     plat_mutex_lock(&g_lock);
     int sheet = is_sheet(addr, lin, row);
     if (!sheet) {
