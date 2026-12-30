@@ -64,7 +64,9 @@ typedef struct PoolRec {
     uint8_t *smap;                     // its mapping; offsets as in buf (from import_lo)
     uint8_t snc;                       // salloc is not coherent (or MKW_SHADOW_CACHED=1): shadow_flush, shadow_inval
     uint32_t sgen;                     // gen_lock: every page write stamped up to this generation is in the shadow
-    volatile uint8_t stouched;         // on the touched list: the GPU may use it in the submission being recorded
+    volatile uint8_t stouched;         // on the touched list: 1 the GPU may use it in the submission being recorded, 2
+                                       // expected to (vk_mem_shadow_ahead) and not resolved yet
+    uint64_t tseen;                    // atomic: the last large submission that resolved it (vk_mem_shadow_ahead)
     uint64_t ssub;                     // shadow_lock: the submission whose shadow sync last covered it
     uint64_t sfence;                   // touch_lock: the submission recording when it went on the early list
     uint8_t shist;                     // gen_lock: one bit per shadow sync of the last 8, set when the CPU had written it

@@ -436,6 +436,7 @@ static const CfgRow rows[] = {
     K("FAST_CORES"),
     K("FEEDBACK"),
     K("FENCE_AHEAD"),
+    K("FENCE_CUT"),
     K("FENCE_EARLY"),
     K("FENCE_EARLY_GUARD"),
     K("FENCE_LATE"),
@@ -643,6 +644,7 @@ static const CfgRow rows[] = {
     K("REEXEC"),
     K("REG_LATE"),
     K("REG_QUEUED"),
+    K("RELEASE_FIRST"),
     K("RENDER_SIZE_PATCH"),
     K("REPLAY_CHECK"),
     K("REPLAY_CORE"),
@@ -658,9 +660,13 @@ static const CfgRow rows[] = {
     K("REPLAY_PAR_DRAWS_B"),
     K("REPLAY_PAR_DRAW_TIMES"),
     K("REPLAY_PAR_FIRST"),
+    K("REPLAY_PAR_FRONT"),   // vk_exec_par.c chunk_size: smaller chunks at a submission's start
+    K("REPLAY_PAR_FRONT_DRAWS"),
+    K("REPLAY_PAR_FRONT_SPAN"),
     K("REPLAY_PAR_HEAD"),
     K("REPLAY_PAR_INPASS"),
     K("REPLAY_PAR_INPASS_ONE"),
+    K("REPLAY_PAR_LAYERS"),   // vk_exec_par.c: chunks begin between the layers of a depth image
     K("REPLAY_PAR_OPLOG"),
     K("REPLAY_PAR_ORDER"),
     K("REPLAY_PAR_PIPE"),
@@ -696,6 +702,7 @@ static const CfgRow rows[] = {
     K("SEQ_UNTIL"),
     K("SEQ_WATCH"),
     K("SHADOW"),
+    K("SHADOW_AHEAD"),   // vk_mem_shadow.c: the last large submission's pools synced as the next begins
     K("SHADOW_AUTO_RUNS"),
     K("SHADOW_CACHED"),
     K("SHADOW_CPU_GEN"),
@@ -749,6 +756,7 @@ static const CfgRow rows[] = {
     K("SUBMIT_APART"),
     K("SUBMIT_CATCHUP"),
     K("SUBMIT_DATA"),
+    K("SUBMIT_FIRST"),   // nvn_api_cmd.c: a submit is queued before the walk for the early-read watch
     K("SUBMIT_THREAD"),
     K("SWKBD_ANSWER"),
     K("SWKBD_TEST"),
@@ -844,6 +852,7 @@ static const CfgRow rows[] = {
     K("VSYNC_LOCK"),
     K("VS_OUTS"),
     K("WAIT_NS"),
+    K("WALK_AHEAD"),   // vk_exec_par.c: the walk on a thread of its own, begun with the submission
     K("WB_CENSUS"),
     K("WB_ORDER"),
     K("WB_PAR"),

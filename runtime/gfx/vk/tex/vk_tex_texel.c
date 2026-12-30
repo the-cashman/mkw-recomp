@@ -84,7 +84,7 @@ static int image_region(const Tex *e, const Region *g, const NVNcopyRegion *r, R
     return 1;
 }
 
-int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd) {
+int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd, VkCommandBuffer into) {
     static volatile int32_t n_astc, n_ds;
     VkImageAspectFlags aspect;
     if (e->f.astc_bw) {
@@ -111,12 +111,12 @@ int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *
                                     .imageSubresource = {aspect, gd.level, g->is3d ? 0 : g->layer0 + (uint32_t)r->zoffset + (uint32_t)z, 1},
                                     .imageOffset = {r->xoffset, r->yoffset, g->is3d ? r->zoffset + z : 0},
                                     .imageExtent = {w, h, 1}};
-    VkCommandBuffer cb = vk_upload_begin();
+    VkCommandBuffer cb = into ? into : vk_upload_begin();
     barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     vkCmdCopyImageToBuffer(cb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, rd->sb, (uint32_t)g->nz, rg);
     barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
             VK_ACCESS_2_HOST_READ_BIT);
-    vk_upload_end();
+    if (!into) vk_upload_end();
     free(rg);
     return 1;
 }
@@ -142,7 +142,7 @@ void image_read_rows(const Region *g, TexRead *rd, uint8_t *mem) {
 int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t *mem, int write) {
     if (!write) {
         TexRead rd;
-        if (!image_read_record(e, g, r, &rd)) return 0;
+        if (!image_read_record(e, g, r, &rd, VK_NULL_HANDLE)) return 0;
         vk_upload_flush(1);
         image_read_rows(g, &rd, mem);
         return 1;

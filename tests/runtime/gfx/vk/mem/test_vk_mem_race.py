@@ -42,6 +42,8 @@ static const char *cfg_get(const char *name) {
     if (!strcmp(name, "MKW_SHADOW_WATCH")) return watch_knob;
     return NULL;
 }
+static const char *cut_knob = "0";
+static int rt_knob(const char *name, const char *def) { return atoi(!strcmp(name, "FENCE_CUT") ? cut_knob : def); }
 static void rt_log(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -54,6 +56,7 @@ static void rt_fatal(const char *fmt, ...) { (void)fmt; exit(3); }
 static uint64_t cur_fence, done_fence, vk_exec_presented;
 static uint64_t vk_exec_recording_fence(void) { return cur_fence; }
 static uint64_t vk_sync_fence_done(void) { return done_fence; }
+static int vk_exec_tail;
 static uint8_t guest[0x3000];
 static void mem_copy_out(uint8_t *dst, uint64_t addr, uint64_t len) { memcpy(dst, guest + addr, len); }
 static void vk_mem_grow(void **arr, int *cap, size_t elem) {
@@ -71,6 +74,7 @@ static void poke(uint64_t lo, uint64_t n, uint8_t v) { memset(guest + lo, v, n);
 
 int main(int argc, char **argv) {
     for (int i = 0; i < 3 && i + 2 < argc; i++) knobs[i] = argv[i + 2][0] == '-' ? NULL : argv[i + 2];
+    if ((!strcmp(argv[1], "level") || !strcmp(argv[1], "tail")) && argc > 5) cut_knob = argv[5];
     printf("level %d\n", race_level());
     const char *w = argv[1];
     if (!strcmp(w, "level")) return 0;
@@ -101,6 +105,12 @@ int main(int argc, char **argv) {
         memcpy(old, shadow, sizeof old);
         printf("unchanged merge wait %llu\n", (unsigned long long)race_check(&pool, 0x1000, 0x2000, 9, old));
         race_log(3);
+    } else if (!strcmp(w, "tail")) {   // MKW_FENCE_CUT alone: only what is read after the cut
+        done_fence = 4, cur_fence = 5, race_note(&pool, 0x1100, 0x1200);
+        poke(0x1100, 0x80, 0x11);
+        printf("wait %llu\n", (unsigned long long)race_check(&pool, 0x1000, 0x2000, 9, NULL));
+        vk_exec_tail = 1, race_note(&pool, 0x1140, 0x1150);
+        printf("wait %llu\n", (unsigned long long)race_check(&pool, 0x1000, 0x2000, 9, NULL));
     } else if (!strcmp(w, "frame")) {   // MKW_SHADOW_RACE=frame
         vk_exec_presented = 10, cur_fence = 5, race_note(&pool, 0x1100, 0x1200);   // frame 10 read it
         vk_exec_presented = 11, cur_fence = 6, race_note(&pool, 0x1300, 0x1400);   // frame 11 read it
@@ -153,9 +163,12 @@ def run(exe: Path, *args: str) -> list[str]:
         (("-", "1", "2"), 2),
         (("-", "1", "1"), 0),  # the coarse guard: no notes
         (("-", "0", "-"), 0),
+        (("-", "-", "-", "1"), 2),  # MKW_FENCE_CUT: the game goes on while the upscaler's part still runs
+        (("-", "-", "1", "1"), 0),
+        (("1", "-", "-", "1"), 1),
     ],
 )
-def test_level(exe: Path, knobs: tuple[str, str, str], level: int) -> None:
+def test_level(exe: Path, knobs: tuple[str, ...], level: int) -> None:
     assert run(exe, "level", *knobs)[0] == f"level {level}"
 
 
@@ -178,6 +191,11 @@ def test_guard_waits_for_the_newest_reader(exe: Path) -> None:
     assert out[1:4] == ["wait 6", "merge wait 6", "unchanged merge wait 0"]
     # each changed note a hit (fence 5 then 6, twice), no bytes counted and no srace lines with the guard
     assert "4 copies over ranges a running submission reads, 0 bytes" in out[4] and "srace:" not in "".join(out)
+
+
+def test_a_cut_only_guards_what_is_read_after_it(exe: Path) -> None:
+    assert run(exe, "tail", "-", "-", "-", "1")[1:] == ["wait 0", "wait 5"]
+    assert run(exe, "tail", "-", "1", "-", "1")[1:] == ["wait 5", "wait 5"]  # with MKW_FENCE_EARLY: all of it
 
 
 def test_frame_mode_counts_by_age(exe: Path) -> None:

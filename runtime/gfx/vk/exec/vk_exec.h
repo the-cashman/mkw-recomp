@@ -251,6 +251,10 @@ void vk_c0_fill(uint8_t bank[VK_C0_BYTES], int stage, const p_bind_buf ssbo[16],
 // alone (1 when op is one); a chunk's start (its state becomes this thread's, x_cur) and end (pass ended, a full barrier,
 // its views freed at its fence, x_cur cleared).
 int vk_exec_op(VkExec *ex, const op_hdr *h);
+// MKW_MESH_BATCH: the run of task/mesh draws that begins at h, at most left ops of one recording: the ops done, *next the one
+// after them; 0: none, h goes to vk_exec_op
+int vk_exec_mesh_run(VkExec *ex, const op_hdr *h, uint64_t left, const op_hdr **next);
+int vk_exec_mesh_batch(VkExec *ex, const op_hdr *h, uint64_t left, const op_hdr **next);   // the same, vk_exec_ops.c
 void vk_exec_drew(VkExec *ex);   // after a draw vk_exec_op recorded outside walk: the split check
 int vk_exec_state_op(VkExec *ex, uint32_t op, const void *a);
 // seen_depth: the depth images earlier chunks bound (nseen -1: unknown), which clear layer by layer (dc_layered)
@@ -261,8 +265,16 @@ void vk_exec_early_begin(uint64_t fence);
 void vk_exec_early_op(const op_hdr *h, uint64_t pos);
 void vk_exec_early_end(void);
 int vk_exec_early_wanted(void);   // MKW_EARLY_PART is on
+void vk_exec_fence_cut(VkExec *ex);   // vk_exec.c: MKW_FENCE_CUT, called before the temporal upscaler's first draw
 void vk_exec_op_pos_set(uint64_t pos);   // a chunk's thread: the position before its first op
 void vk_exec_chunk_end(VkExec *ex);
+// MKW_REPLAY_PAR_LAYERS: the layers of a depth image cleared ahead of their own clears and not written since
+// (vk_exec_clear.c dc_layered), as one chunk leaves them to the next. vk_exec_chunk_layers, after vk_exec_chunk_begin:
+// the ones the walk says the chunk before leaves; vk_exec_chunk_layers_left: what the chunk this thread ended last left.
+typedef struct { VkImage img; uint32_t pending; float depth; } VkExecLayers;
+void vk_exec_chunk_layers(const VkExecLayers *l);
+VkExecLayers vk_exec_chunk_layers_left(void);
+int vk_exec_layers_mode(void);   // 1: a layered depth clear clears every layer at once (MKW_DEPTH_CLEAR_ALL)
 // MKW_SEC_DRAWS (vk_exec_sec.c): a chunk's passes recorded in secondaries of N draws (a measurement)
 void vk_exec_sec_chunk(int on);
 int vk_exec_sec_wanted(void);
@@ -297,11 +309,15 @@ int vk_exec_ssbo_at(const VkExec *ex, int st, const GfxShaderRes *r, p_bind_buf 
 // serially itself (a serial head that the rest of the submission did not follow in chunks); 0: walk as usual. diag: a
 // diagnosis that times ops or passes is on (chunks stay off). vk_exec_par_log: the perf line (MKW_TRACE=perf).
 int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag);
+// Before it, as soon as the submission's mirrors are begun: 1 when its walk goes ahead on a thread of its own
+// (MKW_WALK_AHEAD), while the caller makes the uniform snapshot.
+int vk_exec_par_ahead(VkExec *ex, const uint64_t *handles, int n, int diag);
 void vk_exec_par_tail(VkExec *ex);   // after vk_exec_par returned 1: what must stay in order (the temporal upscaler's part)
 // MKW_REPLAY_PAR_DRAW_TIMES (vk_exec_dstat.c): a chunk thread's MKW_TRACE=draw stage times, added when its chunk
 // ends, and their report
 void vk_exec_draw_timing_chunk(void);
 int vk_exec_draw_timing_chunks(char *buf, int size, double us_per_tick);
+void vk_exec_written_cut(VkExec *ex);   // vk_exec_cb.c: ranges written from here on are not those noted so far (MKW_FENCE_CUT)
 void vk_exec_written_share(VkExec *ex);   // vk_exec_cb.c: its chunks report each GPU-written range once (vk_exec_written.c)
 void vk_exec_par_log(void);
 // The chunk threads' placement (vk_place.c vk_replay_place, MKW_REPLAY_L3): thread t (1..n) on the processors of
