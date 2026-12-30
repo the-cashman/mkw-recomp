@@ -344,6 +344,7 @@ static const CfgRow rows[] = {
     KS("NEWUI_ASKED", "launcher"),   // the classic start screen's card that offers the new one, answered (launcher.cpp)
     K("AB"),
     K("AB_INVERT"),
+    K("ACQUIRE_CUT"),
     K("ACQUIRE_GPU"),
     K("ACQUIRE_HIRES"),
     K("ADDR_QUEUES"),
@@ -382,6 +383,7 @@ static const CfgRow rows[] = {
     K("CLEAR_CENSUS"),
     K("CLEAR_LOAD_OP"),
     K("CLEAR_RUN"),
+    K("COND_QUIET"),   // vk_place.c: a signal nobody waits for makes no system call
     K("COND_TRACE"),
     K("COPY_CACHE"),
     K("COPY_CHECK"),
@@ -520,11 +522,13 @@ static const CfgRow rows[] = {
     K("GPU_HANG_MS"),
     K("GPU_MEM_LIMIT"),
     K("GPU_NAME"),
+    K("GPU_POLL"),
     K("GPU_SIM"),
     K("GUEST_PRIO"),
     K("HALF_RATE_SHADING"),   // =1: Steam's Half Rate Shading on a Steam Deck (cfg_driver_env)
     K("HDR_FAKE"),
     K("HDR_FORCE"),
+    K("HEADROOM_RACE"),
     K("HELPERS_APART"),
     K("HL_TRACE"),
     K("HOSTFN_FAST"),
@@ -556,6 +560,7 @@ static const CfgRow rows[] = {
     K("LAZY_COMMIT"),
     K("LAZY_POOLS"),
     K("LOCALE"),
+    K("LOCK_SPIN"),   // vk_place.c: the recording threads spin longer on a taken lock before they sleep
     K("LOD_DYNAMIC"),
     K("LOGIC_HZ_TT"),
     K("MAPV_DRAIN"),
@@ -585,6 +590,7 @@ static const CfgRow rows[] = {
     K("MIRROR_MERGE_CENSUS"),
     K("MIRROR_MERGE_TIME"),
     K("MIRROR_REUP"),
+    K("MMERGE_MAP"),
     K("MMERGE_SORTED"),
     K("NGX_LOG"),
     K("ONE_PER_CORE"),
@@ -712,7 +718,6 @@ static const CfgRow rows[] = {
     K("SEQ_UNTIL"),
     K("SEQ_WATCH"),
     K("SHADOW"),
-    K("SHADOW_AHEAD"),   // vk_mem_shadow.c: the last large submission's pools synced as the next begins
     K("SHADOW_AUTO_RUNS"),
     K("SHADOW_CACHED"),
     K("SHADOW_CPU_GEN"),
@@ -735,6 +740,8 @@ static const CfgRow rows[] = {
     K("SIMTRACE"),
     K("SKIP_PROGRAMS"),
     K("SLEEP_YIELD"),
+    K("SLICE"),   // vk_place.c: a short scheduler slice for the frame's threads
+    K("SLICE_CHUNKS"),
     K("SPARSE_DROP"),
     K("SPARSE_FREE"),
     K("SPARSE_IMAGES"),
@@ -814,6 +821,7 @@ static const CfgRow rows[] = {
     K("TEX_WB_PRE"),
     K("THREAD_NAMES"),
     K("TL_ROWS"),
+    K("TOUCH_WAKE"),   // vk_mem_shadow.c: the early shadow thread is signalled once a sleep, with its lock free
     K("TRACE_3D"),
     K("TRACE_ADDR"),
     K("TRACE_BINDS"),
@@ -868,9 +876,11 @@ static const CfgRow rows[] = {
     K("VSYNC_LOCK"),
     K("VS_OUTS"),
     K("WAIT_NS"),
+    K("WAKE_AHEAD"),
     K("WALK_AHEAD"),   // vk_exec_par.c: the walk on a thread of its own, begun with the submission
     K("WB_BATCH"),
     K("WB_CENSUS"),
+    K("WB_JOIN"),   // vk_sync.c: a submission's write-backs as one parallel job
     K("WB_ORDER"),
     K("WB_PAR"),
     K("WHEEL_FEEL_LOG"),   // input/kart_feel.c: the road feel's raw values four times a second, for tuning

@@ -82,6 +82,78 @@ static void written_done(void *arg) {   // completion thread
     free(w->r), free(w);
 }
 
+// MKW_WB_JOIN: the lists of a submission's threads as one job. Ranges that overlap go to one thread, in the order they had;
+// the others share no byte. The large ones first, each sliced among the threads that have nothing else left (merge_back): of
+// 11.5 MiB a frame the largest range is 2.4, a fifth, and four are half of it, so a list ended when its largest did.
+typedef struct { uint64_t lo, hi; int seq; } Item;
+typedef struct { uint64_t bytes; int from, n; } Group;   // items [from, from + n)
+static struct { Item *it, *tmp; Group *g; int ct, cm, cg; } J;   // completion thread
+
+static void group_one(void *ctx, int i) {
+    (void)ctx;
+    const Group *g = &J.g[i];
+    for (int k = g->from; k < g->from + g->n; k++) vk_gpu_written(J.it[k].lo, J.it[k].hi - J.it[k].lo);
+}
+
+static void items_by_lo(int n) {   // a merge sort, equal ones as they were
+    for (int w = 1; w < n; w *= 2) {
+        for (int a = 0; a < n; a += 2 * w) {
+            int m = a + w < n ? a + w : n, e = a + 2 * w < n ? a + 2 * w : n, i = a, j = m;
+            for (int k = a; k < e; k++) J.tmp[k] = j >= e || (i < m && J.it[i].lo <= J.it[j].lo) ? J.it[i++] : J.it[j++];
+        }
+        Item *t = J.it;
+        J.it = J.tmp, J.tmp = t;
+        int c = J.ct;
+        J.ct = J.cm, J.cm = c;
+    }
+}
+
+#define LARGE (64u << 10)
+static int groups_make(int n) {   // the items, by lo, into groups: the large ones first, by size
+    int ng = 0, large = 0;
+    for (int i = 0, e; i < n; i = e) {
+        uint64_t hi = J.it[i].hi, bytes = hi - J.it[i].lo;
+        for (e = i + 1; e < n && J.it[e].lo < hi; e++) {
+            bytes += J.it[e].hi - J.it[e].lo;
+            if (J.it[e].hi > hi) hi = J.it[e].hi;
+            for (int k = e; k > i && J.it[k - 1].seq > J.it[k].seq; k--) {
+                Item t = J.it[k];
+                J.it[k] = J.it[k - 1], J.it[k - 1] = t;
+            }
+        }
+        if (ng == J.cg) J.g = grow(J.g, &J.cg, sizeof *J.g);
+        Group g = {bytes, i, e - i};
+        int at = ng++;
+        if (bytes >= LARGE) {
+            J.g[at] = J.g[large], at = large++;
+            for (; at && J.g[at - 1].bytes < bytes; at--) J.g[at] = J.g[at - 1];
+        }
+        J.g[at] = g;
+    }
+    return ng;
+}
+
+void vk_exec_written_all(void **arg, int nw) {   // completion thread
+    int n = 0;
+    uint64_t bytes = 0;
+    for (int k = 0; k < nw; k++) {
+        Written *w = arg[k];
+        for (int i = 0; i < w->n; i++) {
+            if (!w->r[i].own || !w->r[i].size) continue;
+            while (n >= J.ct) J.it = grow(J.it, &J.ct, sizeof *J.it);
+            while (n >= J.cm) J.tmp = grow(J.tmp, &J.cm, sizeof *J.tmp);
+            J.it[n] = (Item){w->r[i].addr, w->r[i].addr + w->r[i].size, n};
+            n++, bytes += w->r[i].size;
+        }
+        free(w->r), free(w);
+    }
+    items_by_lo(n);
+    int ng = groups_make(n);
+    if (bytes >= (256u << 10)) vk_wb_par_nest(ng, group_one, NULL);
+    else
+        for (int i = 0; i < ng; i++) group_one(NULL, i);
+}
+
 static void cb_done(void *arg) {   // completion thread
     CbRes *r = arg;
     VkCtx *c = vk_ctx();
@@ -228,7 +300,7 @@ void note_written(VkExec *ex, uint64_t addr, uint64_t size) {
     CbRes *r = cb_res(ex);
     if (!r->w) {
         if (!(r->w = calloc(1, sizeof *r->w))) rt_fatal("vk: out of memory");
-        vk_completion_add_game(ex->fence, written_done, r->w);
+        vk_completion_ent((VkCompletionEnt){ex->fence, written_done, r->w, VK_DUE_WB});
     }
     Written *w = r->w;
     if (w->c)

@@ -341,10 +341,20 @@ typedef struct {
     const uint8_t *s, *base;
     LazyBase *lazy;
     int cw, n;
-    uint64_t chg[((MERGE_MAX >> 12) + 64) / 64 + 1];   // bit per guest page from addr's: the GPU changed it
+    const uint64_t *mask;   // the pages it may have changed (mmerge_map); NULL: any
+    uint64_t chg[MAP_WORDS];   // bit per guest page from addr's: the GPU changed it
     uint64_t off[66];
     MergeStat st[65];
 } BatchJob;
+
+// MKW_MMERGE_MAP=check: a page the map left out differs from its base: said, and written back all the same.
+static void map_missed(uint64_t page) {
+    static volatile int n;
+    int k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k <= 20 || k % 1000 == 0)
+        rt_log("mem: MKW_MMERGE_MAP=check: guest page %#llx changed and its map does not say so (%d so far)",
+               (unsigned long long)page, k);
+}
 
 static void batch_scan(void *ctx, int i) {
     BatchJob *j = ctx;
@@ -352,8 +362,15 @@ static void batch_scan(void *ctx, int i) {
     for (uint64_t o = j->off[i], e; o < j->off[i + 1]; o = e) {
         e = ((j->addr + o) & ~0xfffull) + 0x1000 - j->addr;
         if (e > j->off[i + 1]) e = j->off[i + 1];
+        uint64_t m = ((j->addr + o) >> 12) - (j->addr >> 12);
+        int out = j->mask && !(j->mask[m / 64] >> (m % 64) & 1);
+        if (out && !mmerge_map_check) continue;
         int r = j->lazy ? lazy_page_base(j->lazy, j->addr + o, j->s + o, e - o, tmp) : 1;
         if (!r || (r == 1 && !memcmp(j->s + o, j->base + o, e - o))) continue;
+        if (out) {
+            if (r == 2 && !memcmp(j->s + o, tmp, e - o)) continue;
+            map_missed((j->addr + o) & ~0xfffull);
+        }
         if (r == 2) lazy_materialize(j->lazy, j->addr + o, j->addr + e);
         uint64_t k = ((j->addr + o) >> 12) - (j->addr >> 12);
         __atomic_fetch_or(&j->chg[k / 64], 1ull << (k % 64), __ATOMIC_RELAXED);   // slices may share a word
@@ -382,13 +399,20 @@ static void batch_write(void *ctx, int i) {
 }
 
 static int merge_back_batched(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy, int cw,
-                              MergeStat *st) {
+                              const uint64_t *mask, MergeStat *st) {
     if (!size || size > MERGE_MAX || (lazy && lazy_check(lazy))) return 0;   // MKW_LAZY_BASE_CHECK compares page by page
     if (__atomic_load_n(&mem_fence_early, __ATOMIC_ACQUIRE)) return 0;   // MKW_FENCE_EARLY: the next submit's watch may be on
+    uint64_t look = size;   // bytes to compare
+    if (mask && !mmerge_map_check) {
+        uint64_t np = 0;
+        for (int i = 0; i < MAP_WORDS; i++) np += (uint64_t)__builtin_popcountll(mask[i]);
+        look = np << 12;
+        if (!np) return *st = (MergeStat){~0ull, 0, 0, 0}, 1;
+    }
     BatchJob j;
-    j.addr = addr, j.size = size, j.s = s, j.base = base, j.lazy = lazy, j.cw = cw, j.n = 0;
+    j.addr = addr, j.size = size, j.s = s, j.base = base, j.lazy = lazy, j.cw = cw, j.mask = mask, j.n = 0;
     memset(j.chg, 0, sizeof j.chg);
-    int par = size >= SLICE_MIN && !vk_wb_par_inside() && vk_wb_par_threads() > 0;
+    int par = look >= SLICE_MIN && !vk_wb_par_inside() && vk_wb_par_threads() > 0;
     for (uint64_t o = 0; o < size; o = par ? ((addr + o) / SLICE + 1) * SLICE - addr : size) j.off[j.n++] = o;
     j.off[j.n] = size;
     if (par) vk_wb_par(j.n, batch_scan, &j);
@@ -410,7 +434,7 @@ static int merge_back_batched(uint64_t addr, uint64_t size, const uint8_t *s, co
 }
 
 // MKW_MERGE_SIMD (default 1; "ab"): merge_back_runs; 0: merge_back_bytes. Returns the bytes copied.
-uint64_t merge_back(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy) {
+uint64_t merge_back(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy, const uint64_t *mask) {
     static int simd = -1;
     if (simd < 0) simd = rt_knob("MERGE_SIMD", "1");
     if (wbc_on < 0) wbc_on = rt_knob("WB_CENSUS", "0");
@@ -422,7 +446,7 @@ uint64_t merge_back(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_
         rt_log("mem: write-backs lift page protections by runs of pages%s (MKW_WB_BATCH%s)",
                batch == 2 ? " in the B blocks" : "", batch ? "" : ": off");
     }
-    if (RT_KNOB_ON(simd) && RT_KNOB_ON(batch) && merge_back_batched(addr, size, s, base, lazy, cpu_wins(), &st)) {}
+    if (RT_KNOB_ON(simd) && RT_KNOB_ON(batch) && merge_back_batched(addr, size, s, base, lazy, cpu_wins(), mask, &st)) {}
     else if (RT_KNOB_ON(simd) && merge_back_sliced(addr, size, s, base, lazy, cpu_wins(), &st)) {}
     else if (RT_KNOB_ON(simd)) merge_back_runs(addr, size, s, base, lazy, cpu_wins(), &st);
     else merge_back_bytes(addr, size, s, base, lazy, cpu_wins(), &st);

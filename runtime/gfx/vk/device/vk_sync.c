@@ -29,7 +29,7 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } Pending;
+typedef struct { uint64_t fence; void (*fn)(void *); void *arg; int kind; } Pending;   // kind: VkCompletionEnt.game
 typedef struct { VkCommandBuffer cb; uint64_t fence; } CmdSlot;   // reusable once the timeline reached fence
 
 static PlatMutex start_lock = PLAT_MUTEX_INIT;
@@ -92,7 +92,14 @@ static PendQ queue;               // side effects in the order they were added
 static PendQ gqueue;
 static uint64_t gdone;            // newest value whose game side effects ran (>= done)
 #define CUTS 8
-static struct { uint64_t fence, part; } cuts[CUTS];   // the part value the cut of fence waits for
+static struct { uint64_t fence, part, at; } cuts[CUTS];   // the part value the cut of fence waits for; when it was issued
+// MKW_WAKE_AHEAD (default 0; "ab"): the game's thread waiting for a value wakes when the GPU has reached it, not when its
+// side effects have run after that, and spins for those (up to NEAR_NS): its own wake-up then costs the frame nothing.
+// Off: no gain (frame +0.04 ms +-0.66; A/B in blocks of 2 s, 60 s of a 24-kart Grand Prix at 240 fps asked, 30/12/2026,
+// chain-u1).
+#define NEAR_NS 2000000ull
+static uint64_t gnear;            // newest value whose game side effects run now, or ran
+static int wake_ahead;
 static uint64_t gempty[CUTS];     // submissions of the game with nothing in them: done for it with the one before
 static uint64_t cut_part;         // sub_lock: the submission being recorded was cut after this part; 0 not, or called off
 static int cut_split;             // sub_lock: the split being made is the cut
@@ -291,17 +298,43 @@ uint64_t vk_sync_cut_rest_ns(void) { return cut_running ? cut_rest_ns : 0; }
 
 static int due(const PendQ *q, uint64_t reached) { return q->n && q->q[q->head].fence <= reached; }
 
+// MKW_WB_JOIN (default 1; 0; "ab"): a submission recorded in chunks has a list of written ranges for each thread that recorded it, and
+// their write-backs ran one list after the other, each until its slowest range was done: 4 to 5 jobs of ~0.23 ms a frame
+// of a 24-kart Grand Prix, with the game waiting (chain-u1, 30/12/2026). Now they are one job (vk_exec_cb.c). A list is only
+// ever run earlier than it stood, and not past an entry that writes the game's memory itself (a uniform update after the cut).
+// With MKW_MMERGE_MAP, both against neither, from the cut to the game going on: 1.09 -> 0.79 ms on Moo Moo Meadows, 1.16 -> 0.68
+// on Rainbow Road; the frame -0.23 ms +-0.18 and -0.13 +-0.10, its p95 8.70 -> 8.01 and 7.83 -> 7.38. This one's share of the
+// stretch: 0.14 and 0.28 ms, +-0.03 (A/B in blocks of 0.5 s, 66 s at 240 fps asked; chain-join2, chain-rain3, 30/12/2026).
+#define JOIN_MAX 32
+static int gather(PendQ *q, const Pending *first, void **arg) {   // st_lock held; q->head: the entry after first
+    int n = 0;
+    arg[n++] = first->arg;
+    for (int i = q->head; i < q->head + q->n && n < JOIN_MAX && q->q[i].fence == first->fence; i++) {
+        if (q->q[i].fn && q->q[i].kind == VK_DUE_WB) arg[n++] = q->q[i].arg, q->q[i].fn = NULL;
+        else if (q->q[i].fn && q->q[i].kind != VK_DUE_PASS) break;
+    }
+    return n;
+}
+
 static void run_due(PendQ *q, uint64_t reached) {   // st_lock held, left for each callback; completion thread
+    static int join = -1;
+    if (join < 0) join = rt_knob("WB_JOIN", "1");
     while (due(q, reached)) {
         Pending p = q->q[q->head++];
         q->n--;
+        if (!p.fn) continue;   // gathered
+        void *all[JOIN_MAX];
+        int n = p.kind == VK_DUE_WB && RT_KNOB_ON(join) ? gather(q, &p, all) : 1;
         plat_mutex_unlock(&st_lock);
         __atomic_store_n(&comp_cb_fn, p.fn, __ATOMIC_RELAXED);
         __atomic_store_n(&comp_cb_since, (int64_t)kern_now_ns(), __ATOMIC_RELAXED);
         if (vk_tl_on() > 0) {
             uint64_t t0 = kern_now_ns();
-            p.fn(p.arg);
+            if (n > 1) vk_exec_written_all(all, n);
+            else p.fn(p.arg);
             cb_note(p.fn, kern_now_ns() - t0);
+        } else if (n > 1) {
+            vk_exec_written_all(all, n);
         } else {
             p.fn(p.arg);
         }
@@ -311,16 +344,52 @@ static void run_due(PendQ *q, uint64_t reached) {   // st_lock held, left for ea
 }
 
 // st_lock held: the game's side effects up to value ran; its waits end, for the empty submissions after it too.
+static uint64_t with_empty(uint64_t v);
 static void game_reached(uint64_t value) {
-    uint64_t was = gdone, v = value > gdone ? value : gdone;
-    while (v < issued && gempty[(v + 1) % CUTS] == v + 1) v++;
+    uint64_t was = gdone, v = with_empty(value > gdone ? value : gdone);
     if (v == was) return;
     __atomic_store_n(&gdone, v, __ATOMIC_RELEASE);
     plat_cond_broadcast(&cv_done);
     vk_tl_reached(was, v, 1);
 }
 
+static uint64_t with_empty(uint64_t v) {   // st_lock held: v and the empty submissions right after it
+    while (v < issued && gempty[(v + 1) % CUTS] == v + 1) v++;
+    return v;
+}
+
+static void game_near(uint64_t value) {   // st_lock held: the GPU's part of value is done, its side effects run now
+    if (!RT_KNOB_ON(wake_ahead) || value <= gnear) return;
+    gnear = with_empty(value);
+    plat_cond_broadcast(&cv_done);
+}
+
 static int part_wait_ns(uint64_t value, uint64_t timeout_ns);
+
+// The completion thread's wait for a cut's part, issued at `at`. MKW_GPU_POLL (default 0; "ab"): asleep until a little
+// before the time the last cuts took, then the semaphore is polled (up to POLL_NS more): a thread the GPU's interrupt
+// has to wake runs some 50-100 us after the work ended. Off: no gain (frame -0.07 ms +-0.38, chain-u1 as above).
+#define POLL_NS 1000000ull
+static int gpu_poll;
+static int cut_wait_ns(uint64_t part, uint64_t at, uint64_t timeout_ns) {
+    static uint64_t took;   // smoothed, from the issue to the cut's end
+    uint64_t now = kern_now_ns();
+    if (RT_KNOB_ON(gpu_poll) && at && took) {
+        uint64_t from = at + took - took / 4;
+        if (from > now && part_wait_ns(part, from - now)) return took -= took / 16, 1;   // sooner than thought
+        for (uint64_t t0 = kern_now_ns(), v; (now = kern_now_ns()) - t0 < POLL_NS;) {
+            if (vkGetSemaphoreCounterValue(vk_ctx()->device, part_sem, &v) == VK_SUCCESS && v >= part) {
+                took = (took * 7 + (now - at)) / 8;
+                return 1;
+            }
+            for (int i = 0; i < 32; i++) plat_pause();
+        }
+    }
+    int ok = part_wait_ns(part, timeout_ns);
+    now = kern_now_ns();
+    if (ok && at && now - at < 20000000ull) took = took ? (took * 7 + (now - at)) / 8 : now - at;
+    return ok;
+}
 
 // MKW_RELEASE_FIRST (default 0; "ab"): the game's waits for a value end before the completion thread frees what its
 // commands used (descriptor pools, buffers, views), which the game does not see. 0: after that, as before.
@@ -330,6 +399,7 @@ static void completion_main(void *arg) {
     VkCtx *c = arg;
     const uint64_t hang = hang_ns(c);
     release_first = rt_knob("RELEASE_FIRST", "0");
+    wake_ahead = rt_knob("WAKE_AHEAD", "0"), gpu_poll = rt_knob("GPU_POLL", "0");
     plat_mutex_lock(&st_lock);
     for (;;) {
         while (!stop && done == issued && !due(&queue, done) && !due(&gqueue, gdone))
@@ -339,17 +409,20 @@ static void completion_main(void *arg) {
         if (issued > done) {
             uint64_t want = done + 1;
             if (cuts[want % CUTS].fence == want && gdone < want) {   // MKW_FENCE_CUT: the game's part of it first
-                uint64_t part = cuts[want % CUTS].part;
+                uint64_t part = cuts[want % CUTS].part, at = cuts[want % CUTS].at;
                 plat_mutex_unlock(&st_lock);
-                int ok = part_wait_ns(part, 100000000ull);
+                int ok = cut_wait_ns(part, at, 100000000ull);
                 plat_mutex_lock(&st_lock);
                 if (ok) {
+                    simtrace("cr", want, 0, 0);   // MKW_SIMTRACE: the GPU reached the cut of want
+                    game_near(want);
                     vk_tl_reached(want - 1, want, 0);
                     cut_at = kern_now_ns();
                     cut_running = 1;
                     run_due(&gqueue, want);
                     cut_running = 0;
                     game_reached(want);
+                    simtrace("cg", want, 0, 0);   // MKW_SIMTRACE: and the game goes on
                     plat_mutex_unlock(&st_lock);
                     mem_early_part_wake();
                     plat_mutex_lock(&st_lock);
@@ -410,6 +483,7 @@ static void completion_main(void *arg) {
                 slow_of = 0;
             }
         }
+        if (reached > done) game_near(reached);
         run_due(&gqueue, reached > gdone ? reached : gdone);
         if (reached > done && RT_KNOB_ON(release_first)) game_reached(reached);
         run_due(&queue, reached);
@@ -862,7 +936,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     if (vk_sim_on()) vk_sim_issue(fence);
     plat_mutex_lock(&st_lock);
     issued_part = part_val;
-    if (cut_part) cuts[fence % CUTS].fence = fence, cuts[fence % CUTS].part = cut_part;
+    if (cut_part) cuts[fence % CUTS].fence = fence, cuts[fence % CUTS].part = cut_part, cuts[fence % CUTS].at = kern_now_ns();
     if (from_game && !n && !recorded) gempty[fence % CUTS] = fence;
     cut_part = 0;
     __atomic_store_n(&issued, fence, __ATOMIC_RELEASE);
@@ -922,7 +996,7 @@ void vk_completion_ent(VkCompletionEnt e) {
         return;
     }
     plat_mutex_lock(&st_lock);
-    pend_add(e.game ? &gqueue : &queue, (Pending){e.fence, e.fn, e.arg});
+    pend_add(e.game ? &gqueue : &queue, (Pending){e.fence, e.fn, e.arg, e.game});
     // The completion thread sleeps only while nothing is issued beyond done: a callback for a later value (the replay's,
     // for the submission it records: counter reports, freed resources) becomes due through the submit, which wakes it.
     if (e.fence <= done) plat_cond_broadcast(&cv_work);
@@ -989,7 +1063,17 @@ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns, const uint64_t *
         ok = 0;   // never submitted nor queued: never reached (as in the null back end)
     } else {
         uint64_t t0 = kern_now_ns();
+        int spun = 0;
         while (*at < value) {   // (at: done or gdone, which change under st_lock)
+            if (at == &gdone && gnear >= value && !spun && kern_now_ns() - t0 < timeout_ns) {   // MKW_WAKE_AHEAD
+                spun = 1;
+                plat_mutex_unlock(&st_lock);
+                uint64_t s0 = kern_now_ns();
+                while (__atomic_load_n(at, __ATOMIC_ACQUIRE) < value && kern_now_ns() - s0 < NEAR_NS)
+                    for (int i = 0; i < 16; i++) plat_pause();
+                plat_mutex_lock(&st_lock);
+                if (*at >= value) break;
+            }
             if (timeout_ns < (1ull << 62)) {
                 uint64_t el = kern_now_ns() - t0;
                 if (el >= timeout_ns) break;
@@ -1075,7 +1159,7 @@ void vk_sync_shutdown(void) {
         completion_thread = NULL;
         plat_mutex_lock(&st_lock);
         queue.head = queue.n = gqueue.head = gqueue.n = 0;   // callbacks of values never submitted
-        memset(cuts, 0, sizeof cuts), memset(gempty, 0, sizeof gempty);
+        memset(cuts, 0, sizeof cuts), memset(gempty, 0, sizeof gempty), gnear = 0;
         plat_mutex_unlock(&st_lock);
         plat_mutex_lock(&sub_lock);
         VkCtx *c = vk_ctx();

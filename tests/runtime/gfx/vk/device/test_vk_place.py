@@ -5,7 +5,8 @@ on model CPUs (cores, L3 groups, fast and slow processors) that print each affin
   fastest core and the process off that whole core, its sibling found by core and not by number (AMD numbers siblings
   0 and 16 on Linux). On a hybrid CPU a fast core only with 8 fast processors left besides it, else the last physical
   core (16/11/2026: the last core alone was an E-core, +4.0 ms a frame; #497). Off by default on Windows with a
-  hybrid CPU (#1125: 13.7 frames over 100 ms a minute on a P-core, 88 on an E-core, 0.21 without the placement).
+  hybrid CPU (#1125: 13.7 frames over 100 ms a minute on a P-core, 88 on an E-core, 0.21 without the placement), and on
+  Linux with 8 cores or more of one kind on one L3, where the recording chunks and the game need the core more.
 - MKW_FAST_CORES (Linux, a hybrid CPU with 8 fast processors to spare): the frame's threads on the fast cores.
 - MKW_SUBMIT_APART: "vk submit" and "vk present" with the frame's threads, not on the replay's processor (aff2).
 - MKW_HELPERS_APART: a thread that works beside the replay thread moves itself to the frame's processors before its first
@@ -17,6 +18,9 @@ on model CPUs (cores, L3 groups, fast and slow processors) that print each affin
   never raised while it is not held to one, and back to normal when it cannot be pinned.
 - MKW_FRAME_PRIO (default 1 on Windows with 4 processors or fewer, else 0): the replay and the chunk threads at
   PLAT_PRIO_HIGHEST, nothing placed.
+- MKW_SLICE (off by default): a short scheduler slice for the process, the chunk threads back on the system's own unless
+  MKW_SLICE_CHUNKS asks for it too; each set once per change.
+- MKW_LOCK_SPIN and MKW_COND_QUIET (off by default): told to the platform once per change.
 - the placement is redone only when something changed; a replay thread that cannot be pinned puts everything back.
 
 Usage: uv run pytest tests/runtime/gfx/vk/device/test_vk_place.py
@@ -79,6 +83,10 @@ static uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
 }
 enum { PLAT_PRIO_NORMAL = 0, PLAT_PRIO_HIGHEST = 2 };
 static void plat_thread_priority(int prio) { printf("priority %d\n", prio); }
+static int plat_process_slice(uint32_t us) { printf("process slice %u\n", us); return 1; }
+static int plat_thread_slice(uint32_t us) { printf("chunk slice %u\n", us); return 1; }
+static void plat_lock_patience(uint32_t us) { printf("patience %u\n", us); }
+static void plat_cond_quiet(int on) { printf("quiet %d\n", on); }
 static int vk_exec_par_threads(void) { return nt_chunks; }
 static void vk_exec_par_priority(int prio) { printf("chunks priority %d\n", prio); }
 static void vk_exec_par_place(const uint64_t *masks, int n, int active) {
@@ -126,6 +134,7 @@ int main(int argc, char **argv) {
     vk_replay_place();
     printf("--\n");
     vk_place_helper(), vk_place_helper();   // two jobs of a helper (this thread, "replay" to the stub)
+    vk_place_chunk(), vk_place_chunk();     // two jobs of a chunk thread
     return 0;
 }
 """
@@ -145,6 +154,8 @@ def bits(*ps: int | range) -> str:
 
 # 6 cores with SMT, siblings k and k+6 (as AMD's are on Linux), one L3
 SMT6 = core_masks(*((k, k + 6) for k in range(6)))
+# 8 cores with SMT, siblings k and k+8, one L3
+SMT8 = core_masks(*((k, k + 8) for k in range(8)))
 # 4 and 5 cores without SMT, 2 with it
 PLAIN4, PLAIN5 = (core_masks(*((k,) for k in range(n))) for n in (4, 5))
 SMT2 = core_masks((0, 2), (1, 3))
@@ -205,6 +216,14 @@ def test_six_core_smt_replay_core_by_default_on_linux_only(exe: Path) -> None:
     else:
         others = bits(range(0, 5), range(6, 11))
         assert first == [f"process {others}", "replay 20"]
+
+
+def test_eight_cores_on_one_l3_keep_no_replay_core_by_default_on_linux(exe: Path) -> None:
+    # Ryzen 7 5700X3D: the chunk threads record, and the replay thread's own core was the one they and the game lacked
+    first = run(exe, SMT8)[0]
+    others = [f"process {bits(range(0, 7), range(8, 15))}", f"replay {bits(7)}"]
+    assert first == (others if os.name == "nt" else [])
+    assert run(exe, SMT8, REPLAY_CORE="1")[0] == others
 
 
 def test_submit_apart_off_keeps_them_on_the_replay_processor(exe: Path) -> None:
@@ -321,6 +340,26 @@ def test_replay_priority_only_when_held_to_one_processor(exe: Path) -> None:
 def test_replay_priority_not_raised_when_the_pin_fails(exe: Path) -> None:
     first = run(exe, SMT6, self_fails=1, REPLAY_CORE="1", REPLAY_PRIO="1")[0]
     assert first[-2:] == ["process fff", "replay fff"]
+
+
+def test_slices_once_for_the_process_and_the_chunk_threads(exe: Path) -> None:
+    assert run(exe, PLAIN6, SLICE="1") == [["process slice 300"], [], []]
+    assert helper[-1] == ["chunk slice 0"]  # back to the system's own after the process's walk, once
+    assert run(exe, PLAIN6, SLICE="1", SLICE_CHUNKS="1") == [["process slice 300"], [], []]
+    assert helper[-1] == ["chunk slice 300"]
+
+
+def test_lock_patience_and_quiet_signals_once(exe: Path) -> None:
+    # the replay thread's; the helper's and the chunk thread's are this same thread to the model: told once
+    assert run(exe, PLAIN6, LOCK_SPIN="1", COND_QUIET="1") == [["patience 20", "quiet 1"], [], []]
+    assert helper[-1] == []
+    assert run(exe, PLAIN6, LOCK_SPIN="ab", COND_QUIET="ab") == [[], [], []]
+
+
+def test_slices_left_alone_by_default(exe: Path) -> None:
+    for knobs in ({}, {"SLICE": "ab"}, {"SLICE_CHUNKS": "1"}):  # "ab": an A block
+        assert run(exe, PLAIN6, **knobs) == [[], [], []]
+        assert helper[-1] == []
 
 
 RAISED = ["chunks priority 2", "priority 2"]

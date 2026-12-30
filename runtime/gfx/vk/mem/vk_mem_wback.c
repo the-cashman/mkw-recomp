@@ -246,13 +246,13 @@ void vk_mem_gpu_pending(uint64_t addr, uint64_t size) {
     snew[nsnew] = (SRange){.lo = addr, .hi = addr + size, .fence = vk_exec_recording_fence(), .part = late ? S_LATE : s_part,
                            .pool = r, .base = base, .merge = r && r->smap, .late = (uint8_t)late, .tnote = qpc()};
     __atomic_store_n(&nsnew, nsnew + 1, __ATOMIC_RELEASE);
-    plat_mutex_unlock(&touch_lock);
+    int wake = 0;
     if (r && r->smap && early_mode > 0 && !__atomic_load_n(&want_new, __ATOMIC_RELAXED)) {
         __atomic_store_n(&want_new, 1, __ATOMIC_RELAXED);
-        plat_mutex_lock(&touch_lock);
-        plat_cond_signal(&touch_cv);
-        plat_mutex_unlock(&touch_lock);
+        wake = touch_waker();
     }
+    plat_mutex_unlock(&touch_lock);
+    touch_signal(wake);
 }
 
 void vk_gpu_written(uint64_t addr, uint64_t size) {
@@ -286,7 +286,9 @@ void vk_gpu_written(uint64_t addr, uint64_t size) {
             int copied = 0;
             if (mbase) {   // merged: the GPU's bytes now, the CPU's stay
                 mem_early_wb_check(addr, size, wf);   // MKW_EARLY_READ_DRY: a later writer running meanwhile
-                wb = merge_back(addr, size, r->smap + (addr - r->import_lo), mbase, lazy);
+                uint64_t mask[MAP_WORDS];
+                int known = size <= MERGE_MAX && mmerge_map(r, addr, size, wf, mask, MAP_WORDS);
+                wb = merge_back(addr, size, r->smap + (addr - r->import_lo), mbase, lazy, known ? mask : NULL);
                 if (lazy) lazy_free(lazy);
                 else free(mbase);
                 if (watch_hi) watch_event("write-back merged", addr, addr + size, 0, wb);
@@ -374,7 +376,7 @@ static int wb_ahead(uint64_t lo, uint64_t hi, uint64_t fence) {
         uint8_t *base = e->mbase + (a - e->lo);
         shadow_inval(e->pool, a, b);
         if (e->lazy) lazy_materialize(e->lazy, a, b);
-        s_wb_bytes += merge_back(a, b - a, s, base, NULL);
+        s_wb_bytes += merge_back(a, b - a, s, base, NULL, NULL);
         memcpy(base, s, b - a);   // the fence's write-back finds nothing changed: the CPU's writes from now on stay
         if (e->lazy && lazy_check(e->lazy)) memcpy(lazy_check(e->lazy) + (a - e->lo), s, b - a);
         if (e->dhi <= e->dlo) e->dlo = a, e->dhi = b;

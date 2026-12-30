@@ -84,7 +84,10 @@ static int spend_oldest(uint64_t lo, uint64_t hi) { (void)lo, (void)hi; return -
 static void spend_remove(uint64_t lo, uint64_t hi) { (void)lo, (void)hi; }
 static void lost_writeback(uint64_t a, uint64_t n, const uint8_t *s, uint8_t *b) { (void)a, (void)n, (void)s, (void)b; }
 static void mem_early_wb_check(uint64_t a, uint64_t n, uint64_t f) { (void)a, (void)n, (void)f; }
-static uint64_t merge_back(uint64_t a, uint64_t n, const uint8_t *s, uint8_t *b, LazyBase *l) { (void)a, (void)s, (void)b, (void)l; return n; }
+#define MERGE_MAX (4ull << 20)
+#define MAP_WORDS 18
+static int mmerge_map(const PoolRec *r, uint64_t a, uint64_t n, uint64_t f, uint64_t *m, int w) { (void)r, (void)a, (void)n, (void)f, (void)m, (void)w; return 0; }
+static uint64_t merge_back(uint64_t a, uint64_t n, const uint8_t *s, uint8_t *b, LazyBase *l, const uint64_t *m) { (void)a, (void)s, (void)b, (void)l, (void)m; return n; }
 static void lazy_free(LazyBase *l) { (void)l; }
 static void watch_event(const char *w, uint64_t lo, uint64_t hi, uint64_t f, uint64_t n) { (void)w, (void)lo, (void)hi, (void)f, (void)n; }
 static int mem_trap(uint64_t a, uint64_t n, const uint8_t *s) { (void)a, (void)n, (void)s; return 0; }

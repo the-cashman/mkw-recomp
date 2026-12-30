@@ -30,8 +30,10 @@ layout(std430, set = 0, binding = 4) buffer Census { uint cnt[2]; };            
 // lo, hi: bytes of the pool; boff: the base of lo & ~3 in its chunk; w0: first word number; pc: pool | chunk << 16
 struct Job { uint lo, hi, boff, w0, pc; };
 layout(std430, set = 0, binding = 5) readonly buffer Jobs { Job job[]; };
+// MKW_MMERGE_MAP: not 0 for each 1024 of the jobs' words (numbered as w0) the GPU changed one of; zeroed before. In VRAM
+layout(std430, set = 0, binding = 6) writeonly buffer Map { uint chg[]; };
 
-// jobs: table entries; words: all of their words; census: 1 counts into cnt (reads the pool: PCIe)
+// jobs: table entries; words: all of their words; census: bit 0 counts into cnt (reads the pool: PCIe), bit 1 fills chg
 layout(push_constant) uniform P { uint jobs, words, census; } p;
 
 #define BLOCK 2048
@@ -47,7 +49,7 @@ uint find(uint g, uint a, uint z) {   // the last job of [a, z) with w0 <= g
 }
 
 void main() {
-    uint changed = 0, kept = 0;
+    uint changed = 0, kept = 0, seen = ~0u;
     uint blocks = (p.words + BLOCK - 1) / BLOCK, per = (blocks + gl_NumWorkGroups.x - 1) / gl_NumWorkGroups.x;
     uint b0 = gl_WorkGroupID.x * per, b1 = min(b0 + per, blocks), prev = 0;
     for (uint bk = b0; bk < b1; bk++) {
@@ -74,13 +76,14 @@ void main() {
                 valid |= 1u << k;
                 if (((x >> (8 * k)) & 0xffu) != 0) m |= 1u << k;
             }
-            if (p.census != 0) {
+            if ((p.census & 1) != 0) {
                 uint y = dst[nonuniformEXT(pi)].w[wi] ^ bv;   // pool bytes away from the base: the CPU wrote them meanwhile
                 for (uint k = 0; k < 4; k++)
                     if ((valid >> k & 1) != 0 && (m >> k & 1) == 0 && ((y >> (8 * k)) & 0xffu) != 0) kept++;
                 changed += bitCount(m);
             }
             if (m == 0) continue;
+            if ((p.census & 2) != 0 && g / 1024 != seen) seen = g / 1024, chg[seen] = 1;
             if (valid == 0xfu) {   // a word inside the range the GPU changed goes back whole: see below
                 dst[nonuniformEXT(pi)].w[wi] = rv;
                 continue;
@@ -89,6 +92,6 @@ void main() {
                 if ((m >> k & 1) != 0) dst8[nonuniformEXT(pi)].b[at + k] = uint8_t((rv >> (8 * k)) & 0xffu);
         }
     }
-    if (p.census != 0 && changed != 0) atomicAdd(cnt[0], changed);
-    if (p.census != 0 && kept != 0) atomicAdd(cnt[1], kept);
+    if ((p.census & 1) != 0 && changed != 0) atomicAdd(cnt[0], changed);
+    if ((p.census & 1) != 0 && kept != 0) atomicAdd(cnt[1], kept);
 }
