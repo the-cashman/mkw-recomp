@@ -159,15 +159,49 @@ static void lp_add(LpEnt *lp, const void *m, uint64_t t0, uintptr_t ra) {
     }
 }
 
+// MKW_LOCK_LOG=<file> (with MKW_LOCK_PROF=1): a line for each wait of LL_NS or more (W) and for each exclusive hold as long that a
+// thread slept through (H): its end in CLOCK_MONOTONIC ns, its length, the thread, the lock, and the calls that led to it, as
+// offsets from the executable, to look up in its symbols. Which section held the lock, not only who took it.
+#define LL_NS 20000
+static void ll_note(char kind, const void *m, uint64_t len) {
+    static int fd = -2;
+    int f = __atomic_load_n(&fd, __ATOMIC_ACQUIRE);
+    if (f == -2) {
+        const char *e = getenv("MKW_LOCK_LOG");
+        int none = -2, o = e && *e ? open(e, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+        if (__atomic_compare_exchange_n(&fd, &none, o, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) f = o;
+        else if (f = none, o >= 0) close(o);
+    }
+    if (f < 0) return;
+    void *at[14];
+    char b[400];
+    uintptr_t base = plat_exe_base();
+    int n = backtrace(at, 14), k = snprintf(b, sizeof b, "%c\t%llu\t%llu\t%ld\t%lx", kind, (unsigned long long)plat_now_ns(),
+                                            (unsigned long long)len, (long)syscall(SYS_gettid), (unsigned long)((uintptr_t)m - base));
+    for (int i = 2; i < n && k < (int)sizeof b - 24; i++) k += snprintf(b + k, sizeof b - (size_t)k, "\t%lx", (unsigned long)((uintptr_t)at[i] - base));
+    b[k++] = '\n';
+    if (write(f, b, (size_t)k) != k) return;   // a diagnosis: a full disk loses lines
+}
+
 static void lh_push(const void *m, uintptr_t ra) {
     if (nlh == LH_DEPTH) memmove(lh, lh + 1, sizeof lh - sizeof *lh), nlh--;   // one released by another thread
     lh[nlh].m = m, lh[nlh].ra = ra, lh[nlh++].t = plat_now_ns();
 }
 
+static void lp_waited(const void *m, uint64_t t0, uintptr_t ra) {
+    uint64_t len = plat_now_ns() - t0;
+    lp_add(lp, m, t0, ra);
+    if (len >= LL_NS) ll_note('W', m, len);
+}
+
 static void lh_pop(const void *m, int slept) {
     for (int i = nlh - 1; i >= 0; i--)
         if (lh[i].m == m) {
-            if (slept) lp_add(lp_hold, m, lh[i].t, lh[i].ra);
+            if (slept) {
+                uint64_t len = plat_now_ns() - lh[i].t;
+                lp_add(lp_hold, m, lh[i].t, lh[i].ra);
+                if (len >= LL_NS) ll_note('H', m, len);
+            }
             lh[i] = lh[--nlh];
             return;
         }
@@ -198,7 +232,7 @@ static inline __attribute__((always_inline)) void lock_at(PlatMutex *m, uintptr_
         uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!(s & (LK_W | LK_R))) {
             if (__atomic_compare_exchange_n(w, &s, s | LK_W, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                if (t0) lp_add(lp, m, t0, ra);
+                if (t0) lp_waited(m, t0, ra);
                 if (lp_on > 0) lh_push(m, ra);
                 return;
             }
@@ -235,7 +269,7 @@ void plat_mutex_lock_shared(PlatMutex *m) {
         uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!(s & (LK_W | LK_S))) {
             if (__atomic_compare_exchange_n(w, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                if (t0) lp_add(lp, m, t0, (uintptr_t)__builtin_return_address(0));
+                if (t0) lp_waited(m, t0, (uintptr_t)__builtin_return_address(0));
                 return;
             }
             continue;

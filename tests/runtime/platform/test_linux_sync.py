@@ -6,6 +6,7 @@
 - with plat_cond_quiet a signal nobody waits for makes no system call; with a waiter it makes one, and no wake is lost in a
   ping-pong of two threads, with a timed wait too.
 - the count of waiters is back at zero when all have left, also after a wait that timed out.
+- MKW_LOCK_LOG names each long wait and the hold a thread slept through, with their lengths, threads and calls.
 
 Usage: uv run pytest tests/runtime/platform/test_linux_sync.py
 """
@@ -26,6 +27,8 @@ SOURCE = ROOT / "runtime/platform/linux_sync.c"
 
 HARNESS = r"""
 #include <errno.h>
+#include <execinfo.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -56,7 +59,8 @@ static long counted(long nr, volatile uint32_t *w, int op, uint32_t val, const s
     __atomic_fetch_add((op & 127) == FUTEX_WAIT ? &waits : &wakes, 1, __ATOMIC_RELAXED);
     return syscall(nr, w, op, val, ts, a, b);
 }
-#define syscall counted
+#define SYSCALL_OF(_1, _2, _3, _4, _5, _6, _7, f, ...) f
+#define syscall(...) SYSCALL_OF(__VA_ARGS__, counted, x, x, x, x, x, (syscall), )(__VA_ARGS__)
 #include "sync.inc"
 #undef syscall
 
@@ -196,3 +200,23 @@ def test_no_wake_is_lost(exe: Path, quiet: str, timed: str) -> None:
 def test_a_signal_nobody_waits_for(exe: Path) -> None:
     assert out(exe, "alone", "0") == [200, 0, 1]
     assert out(exe, "alone", "1") == [0, 0, 0]  # the wait that timed out no longer counts
+
+
+def test_the_log_of_long_waits_and_holds(exe: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "locks.out"
+    monkeypatch.setenv("MKW_LOCK_PROF", "1")
+    monkeypatch.setenv("MKW_LOCK_LOG", str(log))
+    assert out(exe, "held", "0", "300000")[0] > 150
+    rows = [line.split("\t") for line in log.read_text().splitlines()]
+    waits, holds = ([r for r in rows if r[0] == kind] for kind in "WH")
+    assert len(waits) > 150 and len(holds) > 140  # the first hold is not known: the profile starts with a contention
+    assert len({r[4] for r in rows}) == 1  # one lock
+    assert {r[3] for r in waits}.isdisjoint({r[3] for r in holds})  # the waiter and the holders
+    assert all(len(r) > 5 for r in rows)  # the calls
+    assert sorted(int(r[2]) for r in holds)[len(holds) // 2] >= 300000
+
+
+def test_no_log_without_the_switch(exe: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MKW_LOCK_LOG", str(tmp_path / "locks.out"))
+    out(exe, "held", "0", "300000")
+    assert not (tmp_path / "locks.out").exists()
