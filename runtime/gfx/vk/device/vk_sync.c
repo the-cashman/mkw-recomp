@@ -95,8 +95,8 @@ static uint64_t gdone;            // newest value whose game side effects ran (>
 static struct { uint64_t fence, part, at; } cuts[CUTS];   // the part value the cut of fence waits for; when it was issued
 // MKW_WAKE_AHEAD (default 0; "ab"): the game's thread waiting for a value wakes when the GPU has reached it, not when its
 // side effects have run after that, and spins for those (up to NEAR_NS): its own wake-up then costs the frame nothing.
-// Off: no gain (frame +0.04 ms +-0.66; A/B in blocks of 2 s, 60 s of a 24-kart Grand Prix at 240 fps asked, 30/12/2026,
-// chain-u1).
+// Off: no gain found, though a small one would not have shown (frame +0.04 ms +-0.66; A/B in blocks of 2 s, 60 s of a 24-kart
+// Grand Prix at 240 fps asked, 30/12/2026, chain-u1).
 #define NEAR_NS 2000000ull
 static uint64_t gnear;            // newest value whose game side effects run now, or ran
 static int wake_ahead;
@@ -298,8 +298,8 @@ uint64_t vk_sync_cut_rest_ns(void) { return cut_running ? cut_rest_ns : 0; }
 
 static int due(const PendQ *q, uint64_t reached) { return q->n && q->q[q->head].fence <= reached; }
 
-// MKW_WB_JOIN (default 1; 0; "ab"): a submission recorded in chunks has a list of written ranges for each thread that recorded it, and
-// their write-backs ran one list after the other, each until its slowest range was done: 4 to 5 jobs of ~0.23 ms a frame
+// MKW_WB_JOIN (default 1; 0; "ab"): a submission recorded in chunks has a list of written ranges for each thread that recorded
+// it, and their write-backs ran one list after the other, each until its slowest range was done: 4 to 5 jobs of ~0.23 ms a frame
 // of a 24-kart Grand Prix, with the game waiting (chain-u1, 30/12/2026). Now they are one job (vk_exec_cb.c). A list is only
 // ever run earlier than it stood, and not past an entry that writes the game's memory itself (a uniform update after the cut).
 // With MKW_MMERGE_MAP, both against neither, from the cut to the game going on: 1.09 -> 0.79 ms on Moo Moo Meadows, 1.16 -> 0.68
@@ -368,7 +368,8 @@ static int part_wait_ns(uint64_t value, uint64_t timeout_ns);
 
 // The completion thread's wait for a cut's part, issued at `at`. MKW_GPU_POLL (default 0; "ab"): asleep until a little
 // before the time the last cuts took, then the semaphore is polled (up to POLL_NS more): a thread the GPU's interrupt
-// has to wake runs some 50-100 us after the work ended. Off: no gain (frame -0.07 ms +-0.38, chain-u1 as above).
+// has to wake runs some 50-100 us after the work ended. Off: no gain found, though one
+// under ~0.4 ms would not have shown (frame -0.07 ms +-0.38, chain-u1 as above).
 #define POLL_NS 1000000ull
 static int gpu_poll;
 static int cut_wait_ns(uint64_t part, uint64_t at, uint64_t timeout_ns) {
@@ -393,6 +394,7 @@ static int cut_wait_ns(uint64_t part, uint64_t at, uint64_t timeout_ns) {
 
 // MKW_RELEASE_FIRST (default 0; "ab"): the game's waits for a value end before the completion thread frees what its
 // commands used (descriptor pools, buffers, views), which the game does not see. 0: after that, as before.
+// Off: no gain found, though a small one would not have shown (frame +0.06 ms +-0.46; blocks of 2 s, 64 s, 30/12/2026, chain-m1).
 static int release_first;
 
 static void completion_main(void *arg) {
