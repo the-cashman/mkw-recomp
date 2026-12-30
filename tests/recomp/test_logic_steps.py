@@ -502,7 +502,7 @@ def slot(off: int, hz: int) -> float:
     return {"scale": value * r, "decay": value**r, "lerp": 1 - (1 - value) ** r}[found[1]]
 
 
-def frun(site: str, regs: dict[int, float], hz: int) -> float:
+def frun(site: str, regs: dict[int, float], hz: int, out: int = 2) -> float:
     """The register that the line of a float operation leaves its result in: what it adds, multiplies and loads."""
     words = hand_words(site)
     s, stack = dict(regs), {}
@@ -523,13 +523,25 @@ def frun(site: str, regs: dict[int, float], hz: int) -> float:
             s[d] = s[n] * s[m]
         elif w & 0xFFE0FC00 == 0x1E203800:
             s[d] = s[n] - s[m]
+        elif w & 0xFFFFFFE0 == 0x1E2C1000:  # fmov, #0.5
+            s[d] = 0.5
+        elif w & 0xFFFFFC00 == 0x1E20C000:
+            s[d] = abs(s[n])
+        elif w & 0xFFE0FC00 == 0x1E202800:
+            s[d] = s[n] + s[m]
+        elif w & 0xFFE0FC00 == 0x1E206800:
+            s[d] = max(s[n], s[m])
+        elif w & 0xFFE0FC00 == 0x1E201800:
+            s[d] = s[n] / s[m]
+        elif w & 0xFFE00C00 == 0x1E200C00:  # fcsel, the condition true
+            s[d] = s[n]
         elif w & 0xFFE08000 == 0x1F000000:
             s[d] = s[a] + s[n] * s[m]
         else:
             raise AssertionError(f"{w:08x}")
     changed = {k for k in regs if s[k] != regs[k]}
     assert len(changed) <= 1, (site, changed)  # the registers it borrowed are back
-    return s[2]
+    return s[out]
 
 
 # (input's add, the two of the first stage, the two of the second, the second stage's decay), 0x649a70 and 0x1de350
@@ -562,3 +574,39 @@ def test_a_spring_of_the_kart_follows_the_same_curve_at_every_rate(spring: tuple
 
     top = max(curve(60))
     assert curve(hz) == pytest.approx(curve(60), abs=0.06 * top)
+
+
+# (target - stick, the limit's step with the last change in its third register, the stick's add) with their registers:
+# x and y of f_4a0fc0 and of f_4ac020
+STICKS = [
+    (("4a2360", 11, 0, 1), ("4a2370", 4, 3, 6, 5), ("4a23ac", 0, 1, 1)),
+    (("4a2388", 8, 2, 16), ("4a23b8", 4, 3, 7, 3), ("4a23ec", 2, 3, 0)),
+    (("4ac048", 2, 1, 2), ("4ac064", 5, 4, 7, 6), ("4ac09c", 1, 2, 1)),
+    (("4ac04c", 3, 0, 3), ("4ac0a8", 5, 4, 16, 4), ("4ac0dc", 0, 3, 0)),
+]
+
+
+@pytest.mark.parametrize("hz", [120, 144, 240])
+@pytest.mark.parametrize("stick", STICKS)
+def test_the_stick_of_a_bot_turns_as_fast_at_every_rate(stick: tuple, hz: int) -> None:
+    """A bot's stick speeds up by at most 0.1 a step: from full lock it is back at the centre after 4 steps of 1/60 s, and
+    a bot steers against its drift from there. Taken once per logic step that was 2.2 of them at 120 Hz."""
+    (left, a, b, e), (limit, n, m, last, g), (add, base, v, x) = stick
+
+    def centre(rate: int) -> float:
+        """When the stick passes the centre, in 1/60 s; it must stop at the other lock, not past it."""
+        at, speed, when = 1.0, 0.0, 0.0
+        for i in range(rate // 2):
+            gap = -1.0 - at if rate == 60 else frun(left, {a: -1.0, b: at}, rate, e)
+            step = 0.1 if rate == 60 else frun(limit, {n: 0.1, m: 0.1, last: speed}, rate, g)
+            speed = max(min(speed - step, 0.0), gap)  # the game's fcsel chain, for a gap below 0
+            new = at + speed if rate == 60 else frun(add, {base: at, v: speed}, rate, x)
+            if new <= 1e-6 < at:
+                when = (i + at / (at - new)) * 60 / rate
+            at = new
+            assert at > -1.0 - 1e-5
+        assert at == pytest.approx(-1.0, abs=1e-5)
+        return when
+
+    assert centre(60) == pytest.approx(4.0, abs=0.01)
+    assert centre(hz) == pytest.approx(4.0, abs=0.1)
