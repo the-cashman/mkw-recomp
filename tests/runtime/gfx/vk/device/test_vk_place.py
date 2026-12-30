@@ -17,6 +17,8 @@ on model CPUs (cores, L3 groups, fast and slow processors) that print each affin
   never raised while it is not held to one, and back to normal when it cannot be pinned.
 - MKW_FRAME_PRIO (default 1 on Windows with 4 processors or fewer, else 0): the replay and the chunk threads at
   PLAT_PRIO_HIGHEST, nothing placed.
+- MKW_SLICE (off by default): a short scheduler slice for the process, the chunk threads back on the system's own unless
+  MKW_SLICE_CHUNKS asks for it too; each set once per change.
 - the placement is redone only when something changed; a replay thread that cannot be pinned puts everything back.
 
 Usage: uv run pytest tests/runtime/gfx/vk/device/test_vk_place.py
@@ -79,6 +81,8 @@ static uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
 }
 enum { PLAT_PRIO_NORMAL = 0, PLAT_PRIO_HIGHEST = 2 };
 static void plat_thread_priority(int prio) { printf("priority %d\n", prio); }
+static int plat_process_slice(uint32_t us) { printf("process slice %u\n", us); return 1; }
+static int plat_thread_slice(uint32_t us) { printf("chunk slice %u\n", us); return 1; }
 static int vk_exec_par_threads(void) { return nt_chunks; }
 static void vk_exec_par_priority(int prio) { printf("chunks priority %d\n", prio); }
 static void vk_exec_par_place(const uint64_t *masks, int n, int active) {
@@ -126,6 +130,7 @@ int main(int argc, char **argv) {
     vk_replay_place();
     printf("--\n");
     vk_place_helper(), vk_place_helper();   // two jobs of a helper (this thread, "replay" to the stub)
+    vk_place_chunk(), vk_place_chunk();     // two jobs of a chunk thread
     return 0;
 }
 """
@@ -321,6 +326,19 @@ def test_replay_priority_only_when_held_to_one_processor(exe: Path) -> None:
 def test_replay_priority_not_raised_when_the_pin_fails(exe: Path) -> None:
     first = run(exe, SMT6, self_fails=1, REPLAY_CORE="1", REPLAY_PRIO="1")[0]
     assert first[-2:] == ["process fff", "replay fff"]
+
+
+def test_slices_once_for_the_process_and_the_chunk_threads(exe: Path) -> None:
+    assert run(exe, PLAIN6, SLICE="1") == [["process slice 300"], [], []]
+    assert helper[-1] == ["chunk slice 0"]  # back to the system's own after the process's walk, once
+    assert run(exe, PLAIN6, SLICE="1", SLICE_CHUNKS="1") == [["process slice 300"], [], []]
+    assert helper[-1] == ["chunk slice 300"]
+
+
+def test_slices_left_alone_by_default(exe: Path) -> None:
+    for knobs in ({}, {"SLICE": "ab"}, {"SLICE_CHUNKS": "1"}):  # "ab": an A block
+        assert run(exe, PLAIN6, **knobs) == [[], [], []]
+        assert helper[-1] == []
 
 
 RAISED = ["chunks priority 2", "priority 2"]

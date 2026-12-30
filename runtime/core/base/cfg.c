@@ -730,6 +730,8 @@ static const CfgRow rows[] = {
     K("SIMTRACE"),
     K("SKIP_PROGRAMS"),
     K("SLEEP_YIELD"),
+    K("SLICE"),   // vk_place.c: a short scheduler slice for the frame's threads
+    K("SLICE_CHUNKS"),
     K("SPARSE_DROP"),
     K("SPARSE_FREE"),
     K("SPARSE_IMAGES"),

@@ -57,6 +57,12 @@ int plat_process_affinity(uint64_t mask);   // every thread of the process to th
 // efficiency cores keep that work while the frame's threads stay on the fast ones (vk_place.c vk_replay_place). Linux
 // only; on Windows it does nothing, and those threads stay where plat_process_affinity puts the process.
 void plat_thread_background(void);
+// How long a thread may run before the scheduler gives its processor to another that waits for it, in microseconds; 0: the
+// system's own. A thread with a shorter slice that wakes is let in before one with a longer slice has used its up, and
+// its share of the processor stays the same. Linux 6.12 and later; needs no privileges. 1 on success, 0 elsewhere.
+int plat_process_slice(uint32_t us);   // every thread of the process now; threads started later take their creator's.
+                                       // Background threads get the system's own
+int plat_thread_slice(uint32_t us);    // the calling thread
 
 // Interrupting a thread (kernel.c's asynchronous preemption). A thread makes its own handle; another thread stops it
 // wherever it runs, reads where it is, may send it elsewhere, and lets it go on. While it is stopped the caller must not

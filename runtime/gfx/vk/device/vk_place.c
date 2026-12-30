@@ -168,6 +168,39 @@ static int frame_prio(uint64_t all) {
     return on;
 }
 
+// MKW_SLICE (default 0; 1; "ab"; Linux 6.12 or later): the process's threads with a scheduler slice of SLICE_US, the
+// chunk threads with the system's own (2.8 ms on 16 processors), so a thread that wakes on a chunk thread's processor
+// does not wait for the chunk thread's slice to end. In 5 s of a 24-kart Grand Prix (guest-p3, Ryzen 7 with 8 cores,
+// 30/12/2026) threads of the frame waited 1 to 3 ms for a processor about 125 times, most of them behind a chunk thread.
+// MKW_SLICE_CHUNKS (default 0; 1; "ab"; with MKW_SLICE): the chunk threads with the short slice too.
+#define SLICE_US 300
+static uint32_t slice_gen, slice_chunk;   // counts the changes; the chunk threads' slice, 0: the system's own
+static void slices(void) {
+    static int mode = -1, cmode, on, con;
+    if (mode < 0) {
+        mode = rt_knob("SLICE", "0"), cmode = rt_knob("SLICE_CHUNKS", "0");
+        if (mode)
+            rt_log("vk: a scheduler slice of %d us for the process's threads%s, %s the chunk threads%s (MKW_SLICE)", SLICE_US,
+                   mode >= 2 ? " by blocks" : "", cmode ? "with" : "without", cmode >= 2 ? " by blocks" : "");
+    }
+    int want = RT_KNOB_ON(mode), cwant = want && RT_KNOB_ON(cmode);
+    if (want == on && cwant == con) return;
+    if (want != on && !plat_process_slice(want ? SLICE_US : 0)) {
+        static int told;
+        if (!told++) rt_log("vk: the system did not take a scheduler slice for every thread (MKW_SLICE)");
+    }
+    on = want, con = cwant;
+    __atomic_store_n(&slice_chunk, cwant ? SLICE_US : 0, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&slice_gen, 1, __ATOMIC_RELEASE);   // after the walk above, which gave the chunk threads its slice
+}
+
+// Before each job of a chunk thread: its slice, when it changed.
+void vk_place_chunk(void) {
+    static _Thread_local uint32_t at;
+    uint32_t g = __atomic_load_n(&slice_gen, __ATOMIC_ACQUIRE);
+    if (g != at) plat_thread_slice(__atomic_load_n(&slice_chunk, __ATOMIC_RELAXED)), at = g;
+}
+
 void vk_replay_place(void) {
     static int mode = -1, fmode = 0, smode = 0, lmode = 0, lsib = 1, applied = 0, placed = 0, c = -1, nchunk = -1;
     static int cmode = 0, cplaced = 0, tick = 0, pmode = 0;
@@ -251,6 +284,7 @@ void vk_replay_place(void) {
         }
     }
     int up = frame_prio(all);
+    slices();
     int on = RT_KNOB_ON(mode), fon = fmode ? RT_KNOB_ON(fmode) : 0, son = smode ? RT_KNOB_ON(smode) : 0,
         lon = on && lmode && RT_KNOB_ON(lmode), con = cmode ? RT_KNOB_ON(cmode) : 0,
         pon = on && pmode && RT_KNOB_ON(pmode),

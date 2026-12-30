@@ -315,6 +315,44 @@ int plat_process_affinity(uint64_t mask) {
     return ok;
 }
 
+// sched_setattr with the thread's own policy and nice value, so only its slice changes: the scheduler takes sched_runtime
+// of a normal thread as its slice (0.1 to 100 ms, 0: the default) since Linux 6.12 and leaves it out before. The structure is
+// declared here: C libraries before glibc 2.41 have none.
+struct slice_attr {
+    uint32_t size, policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t priority;
+    uint64_t runtime, deadline, period;
+};
+static int slice_set(pid_t tid, uint32_t us) {
+    struct slice_attr a = {0};
+    if (syscall(SYS_sched_getattr, tid, &a, sizeof a, 0)) return 0;
+    if (a.policy != SCHED_OTHER) return 1;   // a real-time or deadline thread has no slice of this kind
+    a.size = sizeof a, a.flags &= 1;   // keeps SCHED_FLAG_RESET_ON_FORK; the others change more than the slice
+    a.runtime = us * 1000ull;
+    return !syscall(SYS_sched_setattr, tid, &a, 0);
+}
+
+int plat_thread_slice(uint32_t us) { return slice_set(0, us); }
+
+int plat_process_slice(uint32_t us) {
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return 0;
+    int ok = 1;
+    pthread_mutex_lock(&bg_lock);   // as in plat_process_affinity
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        pid_t tid = (pid_t)atoi(e->d_name);
+        int bg = 0;
+        for (int i = 0; i < bg_n && !bg; i++) bg = bg_tid[i] == tid;
+        if (!slice_set(tid, bg ? 0 : us) && errno != ESRCH) ok = 0;   // ESRCH: it ended meanwhile
+    }
+    pthread_mutex_unlock(&bg_lock);
+    closedir(d);
+    return ok;
+}
+
 // The descriptors this process was started with (beyond stdin, stdout and stderr), noted before main: what the program
 // that started it handed down, such as the AppImage runtime's pipe that keeps its mount alive. They stay inherited.
 enum { BORN_FDS = 1024 };
