@@ -54,6 +54,12 @@
 #include <xxhash.h>
 
 #define MAX_CHUNKS VK_SPLIT_EXTRA
+// Draws a chunk with 8 or more physical cores (384 with fewer; MKW_REPLAY_PAR_DRAWS). A race's main pass came in chunks of
+// 300-384 draws and up to 4.5 ms, and every replay over ~7.5 ms waited for one of them with the other threads idle.
+// In-race A/B against 384, 24 karts, Ryzen 7 5700X3D and RX 7900 XT at 4K: frame -0.92 ms +-0.52, replay -0.73 +-0.40
+// (11 pairs of 4 s, 30/12/2026). Each cut inside a pass costs GPU time (MKW_REPLAY_PAR_INPASS below); that card gains in
+// all, a slow one next to such a CPU is not measured.
+#define CHUNK_DRAWS_8 160
 #define MAX_THREADS 16
 #define DIMG_MAX 128
 #define COST_CB 32       // MKW_REPLAY_PAR_COST: draws a bucket of the cost profile
@@ -77,6 +83,8 @@ typedef struct {
     VkCompletionList done; // its completion callbacks, added in chunk order once every chunk is recorded
     VkExecFrame counters;  // its MKW_TRACE=gfx frame counters, summed into vk_exec_frame_all at the join
     VkUsnapLog ulog;       // the uniform snapshot regions it bound from the copy and those it dropped
+    VkExecLayers lay, left;   // MKW_REPLAY_PAR_LAYERS: depth layers cleared ahead, as the walk hands them to it and as
+                              // its recording left them (send_ready compares the next chunk's lay with left)
 } Chunk;
 
 typedef struct { VkCommandBuffer cb; uint64_t fence; } CbSlot;
@@ -178,6 +186,21 @@ static struct {
     float cost_mean;
     uint64_t n_costsub, n_costcut;    // since the last perf line: submissions walked with a profile, cuts made by cost
     uint64_t n_costidle;              // and those with a profile where no chunk could reach the cap (cost_begin)
+    // MKW_REPLAY_PAR_LAYERS (lay_clear): the knob and this submission's; the layers of lay.img cleared ahead at the walk's
+    // op and those whose clear came; the layers and aspects of the walk's depth target, a draw since it was set
+    int front, front_now, front_span, front_draws;   // MKW_REPLAY_PAR_FRONT (chunk_size)
+    int lay_mode, lay_on, wdrew;
+    VkExecLayers lay;
+    uint32_t lay_done, wdbits;
+    VkImageAspectFlags wdasp;
+    uint64_t n_laycut, n_layagain;    // since the last perf line: chunks begun between the layers of a depth image, and
+                                      // recorded again as the one before left other layers than the walk said
+    // MKW_WALK_AHEAD (walker): the knob and this submission's; under lock: the prescan's result (1, -1 serial), the chunks
+    // complete before the gate opened, the gate, the plan over and its result, a texture the walk asks the replay for
+    int wa, wa_now, wa_scan, planned, gate, wa_done, wa_r;
+    const tex_t *want;
+    const VkTexImage *want_img;
+    PlatCond served;
     double cost_err_ns, cost_meas_ns; // and their chunks' predicted cost against the measured: |difference|, measured
     struct { int draws; uint64_t used; float ns[COST_NB]; } cost_prof[COST_SLOTS];
 } P;
@@ -348,7 +371,7 @@ static void job_start(void) {
     uint64_t u0 = kern_now_ns();
     vk_usnap_join();   // MKW_USNAP_SPLIT: the chunks bind from the whole snapshot
     P.usnap_join_ns += kern_now_ns() - u0;
-    if (P.npdrop) {
+    if (P.npdrop && !P.wa_now) {
         for (int i = 0; i < P.npdrop; i++) vk_usnap_drop_pos(P.pdrop[i].addr, P.pdrop[i].size, P.pdrop[i].pos);
         P.npdrop = 0;
     }
@@ -359,6 +382,13 @@ static void job_start(void) {
     __atomic_store_n(&P.threads_now, P.threads_a < P.threads && !rt_ab() ? P.threads_a : P.threads, __ATOMIC_RELEASE);
     __atomic_store_n(&P.next, (uint64_t)gen << 32, __ATOMIC_RELEASE);
     P.walking = 1;
+    if (P.wa_now) {   // the walk is ahead: what it has complete goes out at once
+        for (int i = 0; i < P.npdrop; i++) vk_usnap_drop_pos(P.pdrop[i].addr, P.pdrop[i].size, P.pdrop[i].pos);
+        P.npdrop = 0;
+        __atomic_store_n(&P.gate, 1, __ATOMIC_RELEASE);
+        P.walking = !P.wa_done;
+        __atomic_store_n(&P.avail, !P.wa_done ? P.planned : P.wa_r && P.nch >= 2 ? P.nch : 0, __ATOMIC_RELEASE);
+    }
     plat_cond_broadcast(&P.work);
     plat_mutex_unlock(&P.lock);
 }
@@ -367,6 +397,16 @@ static void job_start(void) {
 // out to the threads, and the ready ones sent. The walk went first in full and the GPU got nothing until it ended:
 // 2.1 ms a race submission on the i5-8400, the GPU idle 4.3 ms more a frame than serial (tl60a, 16/11/2026).
 static void publish(int upto) {
+    if (P.wa_now) {   // the walker: handed out once the replay thread opened the gate (job_start), which also sends
+        plat_mutex_lock(&P.lock);
+        P.planned = upto;
+        if (P.gate) {
+            __atomic_store_n(&P.avail, upto, __ATOMIC_RELEASE);
+            plat_cond_broadcast(&P.work);
+        }
+        plat_mutex_unlock(&P.lock);
+        return;
+    }
     if (!P.pipe_now || upto <= P.avail) return;
     if (P.precheck) precheck();
     if (!P.avail) job_start(), P.ch0_pub_ns += P.t_job - P.t_walk, simtrace("c0", P.fence, 0, 0);   // chunks out
@@ -434,6 +474,7 @@ static void chunk_add(const Pos *p, const VkExec *st) {
     c->ns = 0, c->pred0 = P.cost_run;
     c->dimg0 = P.dimg_over || (P.depth_off && P.nch) ? -1 : P.ndimg;
     c->done.n = 0, c->ulog.nhit = c->ulog.nhpos = 0;
+    c->lay = P.lay_on && P.nch ? P.lay : (VkExecLayers){0};
     memset(&c->counters, 0, sizeof c->counters);
     *c->ex = *st;
     if (P.nch == 1) P.ch0_draws += (uint64_t)(P.wdraws - (P.head_at > 0 ? P.head_at : 0));
@@ -475,6 +516,7 @@ static int head_end(const Pos *at, const VkExec *w, int draws) {
     c->dimg0 = P.dimg_over || P.depth_off ? -1 : P.ndimg;
     *c->ex = *w;
     P.head_now = 0, P.head_at = draws;
+    P.lay = (VkExecLayers){0}, P.lay_done = 0;   // (the head's own are not handed on)
     vk_exec_shadow_walk(&P.shc, NULL, VK_SHADOW_BEGIN);   // the head's draws were counted as recorded
     P.n_head++, P.head_ndraws += (uint64_t)draws, P.head_ns += kern_now_ns() - P.t_walk;
     simtrace("he", P.fence, (uint64_t)draws, 0);   // MKW_SIMTRACE: the serial head ends (prescan and slot check next)
@@ -508,7 +550,14 @@ static int head_end(const Pos *at, const VkExec *w, int draws) {
     return 1;
 }
 
+// MKW_REPLAY_PAR_FRONT (default 1 with 8 or more physical cores; "ab"): chunks that begin in a submission's first FRONT_SPAN
+// draws hold at most FRONT_DRAWS. The GPU needs longer for a race submission than its recording takes, so only what
+// holds back its start and its first passes counts: with 384 draws from the fourth chunk on, the shadow maps and the
+// first scene pass came in chunks of 1.3-2 ms, and the GPU, done with the few draws before them, waited.
+#define FRONT_SPAN 1000
+#define FRONT_DRAWS 96
 static int chunk_size(int k, int C) {
+    if (P.front_now && P.ch[k].d0 < P.front_span && C > P.front_draws) C = P.front_draws;
     if (P.first_draws <= 0) return C;
     int s = P.first_draws << (k < 16 ? k : 16);
     return s < C ? s : C;
@@ -637,12 +686,25 @@ static inline void plan_bind_handles(uint64_t *dst, int cap, const p_bind_handle
 // every layer of the shadow map at once only within the chunk that bound it first.
 // With a serial head (P.head_now), the replay thread records each op as the walk follows it, and the head ends where a
 // chunk could be cut once it has P.head_draws draws. 2: the head took the whole submission (recorded serially).
+static void plan_drop_list(uint64_t addr, uint64_t size, uint64_t pos);
 static void plan_drop(uint64_t addr, uint64_t size, uint64_t pos) {
     if (!P.plan_drop_now || !addr || !size) return;
-    if (P.avail) {
+    if (P.wa_now ? __atomic_load_n(&P.gate, __ATOMIC_ACQUIRE) : P.avail) {
         vk_usnap_drop_pos(addr, size, pos);
         return;
     }
+    if (!P.wa_now) {
+        plan_drop_list(addr, size, pos);
+        return;
+    }
+    plat_mutex_lock(&P.lock);   // the replay thread takes the list as it opens the gate
+    int open = P.gate;
+    if (!open) plan_drop_list(addr, size, pos);
+    plat_mutex_unlock(&P.lock);
+    if (open) vk_usnap_drop_pos(addr, size, pos);
+}
+
+static void plan_drop_list(uint64_t addr, uint64_t size, uint64_t pos) {
     if (P.npdrop == P.cpdrop) {
         P.cpdrop = P.cpdrop ? P.cpdrop * 2 : 128;
         if (!(P.pdrop = realloc(P.pdrop, sizeof *P.pdrop * (size_t)P.cpdrop)))
@@ -675,25 +737,107 @@ static void plan_drop_stage(const VkExec *w, int st, uint64_t bits, uint64_t pos
     }
 }
 
+// ---- MKW_REPLAY_PAR_LAYERS (default 1; "ab"): chunks may begin between the layers of a depth image and inside a pass on
+// one. The game clears and draws its 3-layer shadow map layer by layer, and the first clear clears every layer
+// (vk_exec_clear.c dc_layered): only the chunk that made it knew the others need no clear of their own, so the map was
+// one chunk of ~500 draws, 2 ms of recording that the GPU, done with the little before it, waited for in every race
+// frame (Ryzen 7 5700X3D, RX 7900 XT, 24 karts: the first chunk with real GPU work ready 3.8 ms after the submit).
+// The walk now follows the clears as dc_layered does and gives each chunk the layers still cleared ahead at its start.
+// It is a prediction: send_ready compares it with what the chunk before really left and records the chunk again, its
+// remaining layers cleared one by one, when it assumed a layer cleared that is not. So a wrong one costs time, never
+// a picture.
+static uint32_t depth_bits(const p_set_rt *r, const VkTexImage *di) {   // the layers the depth view covers; 0: not known
+    if (!di || di->layers < 2 || di->layers > 32 || di->levels != 1) return 0;
+    int hv = r->has_dview && r->dview.set_layers;
+    uint32_t base = hv ? (uint32_t)r->dview.min_layer : 0, n = hv && r->dview.nlayers ? (uint32_t)r->dview.nlayers : di->layers;
+    if (base >= di->layers) return 0;
+    if (n > di->layers - base) n = di->layers - base;
+    return (n >= 32 ? ~0u : (1u << n) - 1u) << base;
+}
+
+static void lay_clear(const VkExec *w, const p_clear_ds *c) {
+    if (w->render_disabled || !c->depth_mask || !P.wdimg || !P.wdbits) return;
+    float d = c->depth < 0.0f ? 0.0f : c->depth > 1.0f ? 1.0f : c->depth;
+    uint32_t bit = P.wdbits;
+    int ahead = P.lay.img == P.wdimg && P.lay.depth == d && (P.lay.pending & bit);
+    if (P.lay.img == P.wdimg) P.lay.pending &= ~bit;   // cleared now, by itself or with the others
+    if (P.wdrew || bit & (bit - 1) || (d != 0.0f && d != 1.0f) || (P.wdasp & VK_IMAGE_ASPECT_STENCIL_BIT)) return;
+    if (ahead) {
+        P.lay_done |= bit;
+        return;
+    }
+    int i = 0;
+    while (i < P.ndimg && P.dimg[i] != P.wdimg) i++;
+    int seen = P.ch[P.nch - 1].dimg0;
+    if (seen < 0 || i < seen) return;   // an earlier chunk bound it: this layer alone (dc_seen)
+    if (P.lay.img == P.wdimg && P.lay_done && !(P.lay_done & bit)) {   // its other layers were dropped: this one alone
+        if (P.lay.depth == d) P.lay_done |= bit;
+        return;
+    }
+    P.lay = (VkExecLayers){P.wdimg, (P.wdlayers >= 32 ? ~0u : (1u << P.wdlayers) - 1u) & ~bit, d}, P.lay_done = bit;
+}
+
+// A chunk's layers against those the chunk before it left cleared, once both are recorded: 1 when it took one for cleared
+// that is not; lay then holds the ones that are.
+static int lay_trim(VkExecLayers *lay, const VkExecLayers *left) {
+    uint32_t have = left->img == lay->img && left->depth == lay->depth ? left->pending : 0;
+    int wrong = (lay->pending & ~have) != 0;
+    lay->pending &= have;
+    return wrong;
+}
+
+static int lay_drops(uint32_t op) {   // the ops that forget the layers cleared ahead (vk_exec_op's dc_drop)
+    switch (op) {
+    case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_TEX: case OP_SIGNAL_EVENT:
+    case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_RENDER_ENABLE: case OP_RENDER_COND: case OP_CLEAR_BUF:
+        return 1;
+    }
+    return 0;
+}
+
+// A target's image as vk_texture_get gives it. MKW_WALK_AHEAD: the walker takes the ones that exist and need nothing;
+// making one or checking its storage may record an alias copy into the replay's command buffer (vk_tex_alias.c), so
+// the replay thread does those (par_ahead_run).
+static const VkTexImage *walk_texture(const tex_t *t) {
+    const VkTexImage *img;
+    if (!P.wa_now) return vk_texture_get(t);
+    if (!t || vk_texture_get_ready(t, &img)) return t ? img : NULL;
+    plat_mutex_lock(&P.lock);
+    P.want = t;
+    plat_cond_broadcast(&P.finished);
+    while (P.want) plat_cond_wait(&P.served, &P.lock);
+    img = P.want_img;
+    plat_mutex_unlock(&P.lock);
+    return img;
+}
+
 static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
     VkExec *w = &P.end;
-    *w = *ex0;
+    if (ex0 != w) *w = *ex0;
     P.nch = P.nupd = P.ncond = P.cplan.n = P.npdrop = 0;
     P.plan_drop_now = RT_KNOB_ON(P.plan_drop) && !P.head_now;
     uint64_t pd_ser = 0, pd_bits[NVN_BIND_STAGES] = {0};
     int pd_any = 0;
     P.plan_ops = 0, P.tail = 0;
-    if (!P.ew_now) vk_exec_early_begin(ex0->fence);   // MKW_EARLY_PART: what the submission writes, by position
+    int early = !P.ew_now && !P.wa_now && vk_exec_early_wanted();
+    if (!P.ew_now && !P.wa_now) vk_exec_early_begin(ex0->fence);   // MKW_EARLY_PART: what the submission writes, by position
     P.ndimg = P.dimg_over = 0, P.wdimg = P.dc_img = VK_NULL_HANDLE, P.wdlayers = P.dc_left = 0;
+    P.lay = (VkExecLayers){0}, P.lay_done = P.wdbits = 0, P.wdasp = 0, P.wdrew = 1;
+    P.front_now = RT_KNOB_ON(P.front);
     P.wq.n = 0, P.wq.cur = 0;   // as the serial replay's, per submission (vk_exec_record)
     if (!P.pipe_now) tid_reset();   // (with it, prescan noted and checked them all)
     if (P.precheck && !P.pipe_now)
         for (int s = 0; s < NVN_BIND_STAGES; s++) tid_note(ex0->tex[s], 128);
     Pos p = {0, 0, nvn_op_first(handles[0]), {0}};
     chunk_add(&p, w);
+    const VkTexImage *d0;
+    if (P.lay_on && !P.head_now && w->rt.depth && vk_texture_get_ready(w->rt.depth, &d0) && d0) {   // bound from before
+        P.wdimg = d0->image, P.wdlayers = d0->layers, P.wdbits = depth_bits(&w->rt, d0), P.wdasp = d0->aspect, P.wdrew = 0;
+        dimg_note(d0->image);
+    }
     vk_exec_shadow_walk(&P.shc, NULL, VK_SHADOW_BEGIN);
     int draws = 0, in_chunk = 0;
-    int head = P.head_now, ew = P.ew_now, pipe = P.pipe_now;
+    int head = P.head_now, pipe = P.pipe_now, sends = pipe && !P.wa_now;
     int cut = P.cut, cut_op = P.cut_op, oplog1 = P.oplog[1];
     int trusted = pipe && !head, eyes = vk_st_planned();
     int inpass_mult = RT_KNOB_ON(P.inpass_one) ? 1 : 2;
@@ -705,7 +849,8 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
         const void *a = nvn_op_payload(h);
         Pos at = p;   // the op itself: a cut before it starts the next chunk there
         p.h = nvn_op_next(h);
-        if (__builtin_expect(!ew, 0)) vk_exec_early_op(h, ops + 1);   // its replay position (vk_exec_op_pos)
+        if (__builtin_expect(early, 0)) vk_exec_early_op(h, ops + 1);   // its replay position (vk_exec_op_pos)
+        if (__builtin_expect(P.lay.pending != 0, 0) && lay_drops(op)) P.lay.pending = 0;
         if (__builtin_expect(head && !stay && head_stop(h, a), 0)) {
             P.plan_ops = ops;
             if (!head_end(&at, w, draws)) return 0;
@@ -864,12 +1009,16 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
                 if (head) stay = 1;
                 else {
                     P.plan_ops = ops, P.plan_draws = draws, P.tail = 1, P.tail_pos = at;
-                    for (uint64_t k = ops + 2; !ew && settle_fast(&p, handles, n); k++)   // MKW_EARLY_PART: the rest's writes
+                    for (uint64_t k = ops + 2; early && settle_fast(&p, handles, n); k++)   // MKW_EARLY_PART: the rest's writes
                         h = p.h, p.h = nvn_op_next(h), vk_exec_early_op(h, k);
                     return 1;
                 }
             }
             draws++, P.wdraws = draws;
+            if (op != OP_DISPATCH && op != OP_DISPATCH_IND && !w->render_disabled) {   // a pass on the depth target
+                P.wdrew = 1;
+                if (P.lay.pending && P.wdimg == P.lay.img) P.lay.pending &= ~P.wdbits;
+            }
             if (eyes) vk_st_note(w, op, a);
             if (P.plan_drop_now && w->prog && (op == OP_DISPATCH || op == OP_DISPATCH_IND || !w->render_disabled)) {
                 if (w->prog->serial != pd_ser) {
@@ -893,16 +1042,16 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
             if (!head && !w->render_disabled && op != OP_DISPATCH && op != OP_DISPATCH_IND &&
                 ((w->rt.depth && (!w->rt.n || !w->rt.color[0])) || P.shc.was))
                 vk_exec_shadow_walk(&P.shc, w, VK_SHADOW_DRAW);
-            if (pipe && !(draws & 31) && P.sent < P.avail) send_ready(0);   // the chunks done meanwhile
+            if (sends && !(draws & 31) && P.sent < P.avail) send_ready(0);   // the chunks done meanwhile
             if (P.cost_now) P.cost_run += cost_at(draws - 1);   // MKW_REPLAY_PAR_COST (past the head only)
             int due = 0, by_cost = 0;
             if (!head && !cut_op && !cut) {
                 due = (in_chunk += w->eye != 2 || vk_st_repeats(w)) >= inpass_mult * chunk_size(P.nch - 1, C);
                 if (!due) due = by_cost = cost_due();
             }
-            if (due && P.dc_img && P.inpass) P.n_dchold++;
+            if (due && P.dc_img && P.inpass) P.n_dchold += !P.lay_on, P.n_laycut += (uint64_t)P.lay_on;
             if (head ? 0 : cut_op ? 0 : cut ? draws == cut
-                         : due && P.inpass && P.nch + P.qleft < MAX_CHUNKS && !P.dc_img) {
+                         : due && P.inpass && P.nch + P.qleft < MAX_CHUNKS && (P.lay_on || !P.dc_img)) {
                 P.plan_ops = ops + 1, in_chunk = 0, chunk_add(&p, w), P.n_inpass += !cut;
                 P.n_costcut += (uint64_t)by_cost;
             }
@@ -913,10 +1062,11 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
             if (memcmp(&w->rt, a, sizeof w->rt)) {
                 uint64_t rt0 = (rt_trace & RT_TRACE_PERF) ? kern_now_ns() : 0;
                 const p_set_rt *r = a;
-                const VkTexImage *di = r->depth ? vk_texture_get(r->depth) : NULL;
+                const VkTexImage *di = r->depth ? walk_texture(r->depth) : NULL;
                 if (rt0) P.set_rt_ns += kern_now_ns() - rt0;
                 VkImage dimg = di ? di->image : VK_NULL_HANDLE;
-                int fits = P.nch + P.qleft < MAX_CHUNKS && (P.depth_off || ((!dimg || dimg != P.wdimg) && !P.dc_img));
+                int whole = (!dimg || dimg != P.wdimg) && !P.dc_img;   // no depth image's layers on both sides
+                int fits = P.nch + P.qleft < MAX_CHUNKS && (P.depth_off || (P.lay_on && !head) || whole);
                 if (head) {
                     if (fits && !stay && draws >= P.head_draws) {
                         P.plan_ops = ops;
@@ -925,9 +1075,11 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
                     }
                 } else if (!cut && !cut_op && fits) {
                     int full = in_chunk >= chunk_size(P.nch - 1, C);
-                    if (full || cost_due()) P.plan_ops = ops, in_chunk = 0, P.n_costcut += !full, chunk_add(&at, w);
+                    if (full || cost_due())
+                        P.plan_ops = ops, in_chunk = 0, P.n_costcut += !full, P.n_laycut += !whole, chunk_add(&at, w);
                 }
                 P.wdimg = dimg, P.wdlayers = di ? di->layers : 0;
+                P.wdbits = depth_bits(r, di), P.wdasp = di ? di->aspect : 0, P.wdrew = 0;
                 if (dimg) dimg_note(dimg);
                 w->rt = *(const p_set_rt *)a, w->rt_resolved = 0;
                 // The targets' images, made now as the pass would make them (vk_texture_get): a chunk recorded before
@@ -935,7 +1087,7 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
                 // yet: the title's shadow map bound as a 32x32 stand-in, Mario lit wrong (dp01/dp10, MKW_DUMP).
                 uint64_t rt1 = (rt_trace & RT_TRACE_PERF) ? kern_now_ns() : 0;
                 for (int i = 0; i < w->rt.n && i < 8; i++)
-                    if (w->rt.color[i]) vk_texture_get(w->rt.color[i]);
+                    if (w->rt.color[i]) walk_texture(w->rt.color[i]);
                 if (rt1) P.set_rt_ns += kern_now_ns() - rt1;
             }
             if (eyes) vk_st_begins(w, &P.wq, a), vk_st_hud_walk(w, a);   // 3D: an eye's part from here on, or its HUD
@@ -943,7 +1095,9 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
         case OP_CLEAR_DS:
             if (eyes) vk_st_note(w, op, a);
             // The game clears its shadow map layer by layer, a pass between (e1: 2 of 3 layers still cleared one at a
-            // time with cuts only kept off where the depth image stays): no cut until each layer had its clear.
+            // time with cuts only kept off where the depth image stays): no cut until each layer had its clear, but
+            // with MKW_REPLAY_PAR_LAYERS, whose chunks know the layers cleared ahead.
+            if (P.lay_on && !head) lay_clear(w, a);
             if (P.wdimg && P.wdlayers >= 2 && !P.depth_off) {
                 if (P.dc_img != P.wdimg) P.dc_img = P.wdimg, P.dc_left = P.wdlayers;
                 if (!--P.dc_left) P.dc_img = VK_NULL_HANDLE;
@@ -966,6 +1120,7 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
                     c->pos = p, c->op0 = ops + 1, *c->ex = *w;
                     break;
                 }
+                P.lay.pending = 0;   // (dropped at a queue switch, as the serial replay does)
                 if (P.nch >= MAX_CHUNKS) return bail(WHY_QUEUE);
                 P.plan_ops = ops + 1, in_chunk = 0, chunk_add(&p, w), P.n_qcut++;
             }
@@ -1089,6 +1244,7 @@ static void chunk_record(int k, int t, int again) {
     vk_usnap_log(&c->ulog);
     vk_exec_xfer_again(again);
     vk_exec_chunk_begin(ex, P.dimg, c->dimg0);
+    vk_exec_chunk_layers(&c->lay);
     vk_exec_op_pos_set(c->op0);
     vk_tmp_chunk(1);
     vk_exec_draw_upd_seed(ex, P.upd, c->upd0);
@@ -1130,6 +1286,7 @@ static void chunk_record(int k, int t, int again) {
         if (h->op != OP_QUEUE) vk_exec_op(ex, h);   // the walk made the switch (plan): it ends this chunk
     }
     vk_exec_chunk_end(ex);
+    c->left = vk_exec_chunk_layers_left();
     vk_tmp_chunk(0);
     // Ended here, on the thread whose pool it comes from: the replay thread that submits it must not touch it, as this
     // thread may then be recording its next chunk from the same pool (vk_sync_split_with).
@@ -1269,7 +1426,7 @@ static void setup(void) {
     const char *e = cfg_get("MKW_REPLAY_WALK");
     P.walk_diag = e && atoi(e) > 0;
     e = cfg_get("MKW_REPLAY_PAR_DRAWS");
-    P.chunk_draws = e && atoi(e) > 0 ? atoi(e) : 384;
+    P.chunk_draws = e && atoi(e) > 0 ? atoi(e) : plat_cpu_cores(&all, &first) >= 8 ? CHUNK_DRAWS_8 : 384;
     // MKW_REPLAY_PAR_DRAWS_B=N (with MKW_AB, a measurement): N draws a chunk in the B blocks. Why: on a Radeon 660M
     // two 384-draw chunks of ~14 us a draw (5-5.5 ms each, the others 0.2-2 ms) are what the heavy part of the
     // frame's GPU work waits for (pt9, hd660tl), and each cut inside a pass costs GPU time, so only an A/B decides.
@@ -1302,6 +1459,13 @@ static void setup(void) {
     P.pipe = rt_knob("REPLAY_PAR_PIPE", "1");
     P.ew = rt_knob("EARLY_WALK", "1");   // (early_walk)
     P.scan = rt_knob("REPLAY_PAR_SCAN", "1");
+    P.lay_mode = rt_knob("REPLAY_PAR_LAYERS", "1");
+    P.front = rt_knob("REPLAY_PAR_FRONT", plat_cpu_cores(&all, &first) >= 8 ? "1" : "0");
+    e = cfg_get("MKW_REPLAY_PAR_FRONT_SPAN");
+    P.front_span = e && atoi(e) > 0 ? atoi(e) : FRONT_SPAN;
+    e = cfg_get("MKW_REPLAY_PAR_FRONT_DRAWS");
+    P.front_draws = e && atoi(e) > 0 ? atoi(e) : FRONT_DRAWS;
+    P.wa = rt_knob("WALK_AHEAD", "1");
     // draws of the serial head (with PIPE and threads); 0: none; "ab[:N]": N in the A blocks, none in the B blocks
     e = cfg_get("MKW_REPLAY_PAR_HEAD");
     P.head_ab = e && !strncmp(e, "ab", 2);
@@ -1349,7 +1513,7 @@ static void setup(void) {
     if (P.threads_a < P.threads) rt_log("vk: replay chunks: %d threads in the A blocks, %d in the B blocks (MKW_REPLAY_PAR_THREADS_B)", P.threads_a, P.threads);
     if (P.walk_diag) rt_log("vk: light walk of each submission before its replay (MKW_REPLAY_WALK, a measurement)");
     if (!P.mode) return;
-    plat_cond_init(&P.work), plat_cond_init(&P.finished);
+    plat_cond_init(&P.work), plat_cond_init(&P.finished), plat_cond_init(&P.served);
     for (int t = 1; t <= P.threads; t++)
         if (!plat_thread_spawn(worker_main, (void *)(intptr_t)t, "vk chunks", 0)) rt_fatal("vk: cannot start a replay chunk thread");
     rt_log("vk: replay in chunks of %d draws on %d threads besides the replay thread%s (MKW_REPLAY_PAR)", P.chunk_draws,
@@ -1370,9 +1534,10 @@ static int wrong_hits(const Chunk *c) {
 // and later chunks only drop at positions after its own.
 // Only the chunks handed out (P.avail): during a pipelined walk, the later ones are not planned yet.
 static void send_ready(int wait) {
-    while (P.sent < P.avail) {
+    int avail;
+    while (P.sent < (avail = __atomic_load_n(&P.avail, __ATOMIC_ACQUIRE))) {
         int from = P.sent;
-        for (int k = from; k < P.avail; k++) {
+        for (int k = from; k < avail; k++) {
             if (!__atomic_load_n(&P.ready[k], __ATOMIC_ACQUIRE)) {
                 if (!wait || k > from) break;
                 uint64_t q0 = kern_now_ns();
@@ -1383,10 +1548,13 @@ static void send_ready(int wait) {
             }
             Chunk *c = &P.ch[k];
             // the first recording was ended by its thread (chunk_record); the second is on this thread's pool
-            if (vk_usnap_regions() && wrong_hits(c)) chunk_record(k, 0, 1), P.n_again++;
+            int again = vk_usnap_regions() && wrong_hits(c);
+            P.n_again += (uint64_t)again;
+            if (c->lay.pending && lay_trim(&c->lay, &P.ch[k - 1].left)) again = 1, P.n_layagain++;   // (chunk 0 is given none)
+            if (again) chunk_record(k, 0, 1);
             vk_exec_frame_add(&c->counters);
-            for (int i = 0; i < c->done.n; i++) vk_completion_add(c->done.e[i].fence, c->done.e[i].fn, c->done.e[i].arg);
-            if (c->drops && k < P.nch - 1) P.drops_early += c->drops;
+            for (int i = 0; i < c->done.n; i++) vk_completion_ent(c->done.e[i]);
+            if (c->drops && k < __atomic_load_n(&P.nch, __ATOMIC_ACQUIRE) - 1) P.drops_early += c->drops;
             P.sent = k + 1;
         }
         if (P.sent == from) return;
@@ -1405,15 +1573,155 @@ static void send_ready(int wait) {
         // less: an op cut at a chunk's start counts in it)
         int nx = P.sent < __atomic_load_n(&P.avail, __ATOMIC_ACQUIRE);
         vk_sync_split_cover(nx && P.ch[P.sent].op0 ? P.ch[P.sent].op0 - 1 : 0);
+        vk_mem_shadow_part(1);   // MKW_SHADOW_AHEAD: the submission's last part comes later (vk_sync_submit)
         P.ex->cb = vk_sync_split_with(cbs, P.sent - from);
+        vk_mem_shadow_part(0);
         if (!wait) return;
     }
 }
 
+// ---- MKW_WALK_AHEAD (default 1; "ab"; a submission of AHEAD_OPS ops or more, chunk threads and no serial head)
+// The walk on a thread of its own ("vk walk"), begun with the submission. Before, the replay thread made the uniform
+// snapshot, then the prescan, the texture slots' check and the walk, and stopped walking to send each part, 0.4 ms for
+// the first one's shadow copies: the first chunk went out 0.96 ms after the recording began and the ones after it as
+// the walk got to them (24 karts, Ryzen 7 5700X3D). Now three things run at once: the prescan and the walk there, the
+// snapshot on "vk usnap" (vk_usnap.c), the slots' check here. The chunks the walk has complete wait at a gate, which
+// job_start opens once the slots are checked and the snapshot's layout is known; from then on the walk hands out each
+// one it completes, and this thread only sends. What the walk may not do itself, since it has no command buffer: make
+// a target's image or bring one up to date (walk_texture asks this thread).
+#define AHEAD_OPS 4096
+static struct {
+    PlatMutex m;
+    PlatCond cv;
+    int started, go, C;
+} WA = {.m = PLAT_MUTEX_INIT, .cv = PLAT_COND_INIT};
+
+static void walk_room(int nupd, int ncond) {   // no realloc while the chunk threads read them
+    if (nupd > P.cupd && !(P.upd = realloc(P.upd, sizeof *P.upd * (size_t)(P.cupd = nupd + 1024))))
+        rt_fatal("vk: out of memory (replay chunks)");
+    if (ncond > P.ccond && !(P.cond = realloc(P.cond, sizeof *P.cond * (size_t)(P.ccond = ncond + 64))))
+        rt_fatal("vk: out of memory (replay chunks)");
+}
+
+static void walker(void *u) {
+    (void)u;
+    vk_exec_draw_thread();   // find_stage's table (vk_tmp_blend_prog)
+    for (;;) {
+        plat_mutex_lock(&WA.m);
+        while (!WA.go) plat_cond_wait(&WA.cv, &WA.m);
+        WA.go = 0;
+        plat_mutex_unlock(&WA.m);
+        vk_place_helper();
+        vk_mem_recording(P.fence);
+        uint64_t t0 = kern_now_ns();
+        int nupd, ncond, nq, r = 0;
+        tid_reset();
+        if (P.precheck)
+            for (int s = 0; s < NVN_BIND_STAGES; s++) tid_note(P.end.tex[s], 128);
+        Pos p0 = {0, 0, nvn_op_first(P.handles[0]), {0}};
+        int all = prescan(&p0, P.handles, P.n, &nupd, &ncond, &nq);
+        if (all) cost_begin(P.pre_draws, 0), walk_room(nupd, ncond), P.qleft = nq;
+        P.t_walk = kern_now_ns(), P.prescan_ns += P.t_walk - t0;
+        plat_mutex_lock(&P.lock);
+        __atomic_store_n(&P.wa_scan, all ? 1 : -1, __ATOMIC_RELEASE);
+        plat_cond_broadcast(&P.finished);
+        plat_mutex_unlock(&P.lock);
+        if (all) r = plan(&P.end, P.handles, P.n, WA.C);
+        P.plan_ns += kern_now_ns() - P.t_walk;
+        vk_mem_recording(0);
+        plat_mutex_lock(&P.lock);
+        P.wa_r = r, P.wa_done = 1;
+        if (P.gate) {   // every chunk handed out; under two, none was: the submission stays serial
+            if (r && P.nch >= 2) __atomic_store_n(&P.avail, P.nch, __ATOMIC_RELEASE);
+            P.walking = 0;
+            plat_cond_broadcast(&P.work);
+        }
+        plat_cond_broadcast(&P.finished);
+        plat_mutex_unlock(&P.lock);
+    }
+}
+
+int vk_exec_par_ahead(VkExec *ex, const uint64_t *handles, int n, int diag) {
+    P.wa_now = 0;
+    // (P.subs: setup ran, in vk_exec_par; the rest as par_run asks it, and what needs the walk on the replay thread)
+    if (!P.subs || !P.mode || !RT_KNOB_ON(P.mode) || !RT_KNOB_ON(P.wa) || diag || vk_dump_armed || P.subs < (uint64_t)P.warm)
+        return 0;
+    if (!P.threads || !RT_KNOB_ON(P.pipe) || P.reverse || P.norder || P.cut || P.cut_op || P.oplog[1] || P.walk_diag ||
+        (P.head_draws > 0 && !(P.head_ab && rt_ab())))
+        return 0;
+    if (vk_exec_early_wanted() || vk_exec_oq_busy() || vk_st_planned() || vk_tmp_in_order()) return 0;
+    if (n <= 0) return 0;
+    // (counted, not asked of nvn_copy_size: a capture's recordings, nvn/cap, are no copies of the front end's)
+    Pos p = {0, 0, nvn_op_first(handles[0]), {0}};
+    int ops = 0;
+    for (; ops < AHEAD_OPS && settle_fast(&p, handles, n); ops++) p.h = nvn_op_next(p.h);
+    if (ops < AHEAD_OPS) return 0;
+    if (!WA.started && !(WA.started = plat_thread_spawn(walker, NULL, "vk walk", 0)))
+        rt_fatal("vk: cannot start the walk's thread (MKW_WALK_AHEAD=0 walks on the replay thread)");
+    P.handles = handles, P.n = n, P.fence = ex->fence, P.ex = ex, P.sent = 0, P.avail = 0, P.qleft = 0, P.qseen = 0;
+    P.ew_now = P.scan_now = P.head_now = 0, P.head_at = -1, P.pipe_now = 1, P.wdraws = 0;
+    P.cost_now = 0, P.cost_run = 0;
+    P.lay_on = RT_KNOB_ON(P.lay_mode) && vk_exec_layers_mode();
+    P.end = *ex;   // the state the walk goes on from: ex is this thread's meanwhile
+    P.wa_scan = P.planned = P.gate = P.wa_done = P.wa_r = 0, P.want = NULL;
+    P.wa_now = 1;
+    plat_mutex_lock(&WA.m);
+    WA.C = P.chunk_draws_b && rt_ab() ? P.chunk_draws_b : P.chunk_draws;
+    WA.go = 1;
+    plat_cond_signal(&WA.cv);
+    plat_mutex_unlock(&WA.m);
+    return 1;
+}
+
+// The replay thread's side of it, the snapshot begun: as par_run, 1 with every chunk recorded and sent (par_run ends the
+// submission), 0 serial.
+static int par_ahead_run(VkExec *ex) {
+    for (int i = 0; i < 4000 && !__atomic_load_n(&P.wa_scan, __ATOMIC_ACQUIRE); i++) plat_pause();   // ~0.1 ms of work
+    plat_mutex_lock(&P.lock);
+    while (!P.wa_scan) plat_cond_wait(&P.finished, &P.lock);
+    int scan = P.wa_scan;
+    plat_mutex_unlock(&P.lock);
+    if (scan > 0) {
+        if (P.precheck) precheck();
+        vk_exec_written_share(ex);
+        job_start();   // the snapshot's layout joined, the gate open
+        simtrace("c0", P.fence, 1, 0);   // MKW_SIMTRACE: chunks out (b 1: walked ahead)
+    }
+    for (;;) {
+        plat_mutex_lock(&P.lock);
+        while (!P.want && !(P.sent < P.avail && P.ready[P.sent]) && !(P.wa_done && P.sent >= P.avail))
+            plat_cond_wait(&P.finished, &P.lock);
+        const tex_t *want = P.want;
+        int over = !want && P.sent >= P.avail;
+        plat_mutex_unlock(&P.lock);
+        if (want) {
+            const VkTexImage *img = vk_texture_get(want);
+            plat_mutex_lock(&P.lock);
+            P.want_img = img, P.want = NULL;
+            plat_cond_broadcast(&P.served);
+            plat_mutex_unlock(&P.lock);
+        } else if (over) {
+            break;
+        } else {
+            vk_usnap_copied();   // (the first time: its bytes are all there)
+            send_ready(0);
+        }
+    }
+    vk_usnap_copied();
+    return scan > 0 && P.wa_r && P.nch >= 2;
+}
+
 static int par_run(VkExec *ex, const uint64_t *handles, int n, int diag) {
+    uint64_t t0 = kern_now_ns(), t1;
+    if (P.wa_now) {   // (vk_exec_par_ahead asked what follows)
+        if (!par_ahead_run(ex)) return P.wa_scan > 0 ? P.n_serial[WHY_FEW]++, 0 : 0;
+        vk_exec_shadow_walk(&P.shc, NULL, VK_SHADOW_COMMIT);
+        P.n_pipe++, t1 = t0;
+        goto recorded;
+    }
     if (P.walk_diag && !P.mode) {   // the walk alone
         P.pipe_now = 0;
-        uint64_t t0 = kern_now_ns();
+        t0 = kern_now_ns();
         plan(ex, handles, n, 256);
         P.n_draws += (uint64_t)P.plan_draws;
         uint64_t d = kern_now_ns() - t0;
@@ -1432,7 +1740,7 @@ static int par_run(VkExec *ex, const uint64_t *handles, int n, int diag) {
     // go in chunks (plan stops there, vk_exec_par_tail); the submissions after it in the frame, 3D and frames that are
     // not known to have an upscale stay serial. In a 2-player race it rests.
     if (vk_tmp_in_order() || (vk_tmp_upscales() && vk_st_planned())) return P.n_serial[WHY_TEMPORAL]++, 0;
-    uint64_t t0 = kern_now_ns();
+    P.lay_on = RT_KNOB_ON(P.lay_mode) && vk_exec_layers_mode();
     P.cost_now = 0, P.cost_run = 0;   // MKW_REPLAY_PAR_COST: set by cost_begin once a prescan knows the draws
     P.ew_now = RT_KNOB_ON(P.ew) && vk_exec_early_wanted();
     P.handles = handles, P.n = n, P.fence = ex->fence, P.ex = ex, P.sent = 0, P.avail = 0, P.qleft = 0;
@@ -1457,10 +1765,7 @@ static int par_run(VkExec *ex, const uint64_t *handles, int n, int diag) {
         // Every slot checked here in one batch before plan() hands out chunk 0 (at ~0.05 ms), so workers start
         // recording immediately during plan() without contending on tex_lock.
         if (P.precheck) precheck();
-        if (nupd > P.cupd && !(P.upd = realloc(P.upd, sizeof *P.upd * (size_t)(P.cupd = nupd + 1024))))
-            rt_fatal("vk: out of memory (replay chunks)");
-        if (ncond > P.ccond && !(P.cond = realloc(P.cond, sizeof *P.cond * (size_t)(P.ccond = ncond + 64))))
-            rt_fatal("vk: out of memory (replay chunks)");
+        walk_room(nupd, ncond);
         P.qleft = nq;
     }
     P.t_walk = kern_now_ns(), P.wdraws = 0;
@@ -1484,13 +1789,14 @@ static int par_run(VkExec *ex, const uint64_t *handles, int n, int diag) {
     if (!P.ew_now) vk_exec_early_end();
     plat_cond_broadcast(&P.work);
     plat_mutex_unlock(&P.lock);
-    uint64_t t1 = kern_now_ns();
+    t1 = kern_now_ns();
     // With the walk handing chunks out, the threads have the first ones recorded by now: this thread only sends, in
     // order as they are ready. Taking a chunk too, it sent the ready ones only after recording its own (a 384-768 draw
     // one, 3-4 ms): first send 4.6 ms after the chunks began against 1.3, the GPU starting 7-12 ms after the game's last
     // submit against 2-4 serial (pp60a, 16/11/2026).
     if (!P.pipe_now || !P.threads) take_chunks(0, P.gen);
     send_ready(1);
+recorded:;
     uint64_t t2 = kern_now_ns();
     for (int k = 0; k < P.nch && k < CH_STAT; k++) {   // ops and draws; the last chunk runs to the walk's end
         int last = k + 1 == P.nch;
@@ -1516,6 +1822,7 @@ static int par_run(VkExec *ex, const uint64_t *handles, int n, int diag) {
 void vk_exec_par_tail(VkExec *ex) {
     if (!P.tail) return;
     P.tail = 0, P.n_tail++;
+    vk_exec_fence_cut(ex);   // MKW_FENCE_CUT: what the game waits for ends here
     vk_exec_queues_set(&P.wq);
     vk_exec_op_pos_set(P.plan_ops);
     vk_exec_draw_upd_seed(ex, P.upd, P.nupd);
@@ -1531,6 +1838,7 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     if (!P.subs++) setup();
     P.ew_now = P.scan_now = 0;
     int r = par_run(ex, handles, n, diag);
+    P.wa_now = 0;
     if (P.ew_now || P.scan_now) early_walk_join();
     return r;
 }
@@ -1598,6 +1906,11 @@ void vk_exec_par_log(void) {
                (double)P.set_rt_ns / 1e6 / (double)nf, (double)P.usnap_join_ns / 1e6 / (double)nf);
         P.n_dchold = 0;
     }
+    if (P.mode && nf && (P.n_laycut || P.n_layagain))
+        rt_log("perf: chunks begun between the layers of a depth image %.1f a submission, %llu recorded again as the one "
+               "before left other layers (MKW_REPLAY_PAR_LAYERS)", P.n_par ? (double)P.n_laycut / (double)P.n_par : 0,
+               (unsigned long long)P.n_layagain);
+    P.n_laycut = P.n_layagain = 0;
     P.prescan_ns = P.plan_ns = P.chunk_add_ns = P.set_rt_ns = P.usnap_join_ns = 0;
     P.walk_ns = P.rec_ns = P.max_rec_ns = P.first_ns = P.n_par = P.n_chunks = P.n_draws = P.drops_early = P.w_subs = P.n_cond = P.n_again = 0;
     P.n_inpass = P.n_qcut = P.n_pre = P.pre_ns = P.n_pipe = P.ch0_draws = P.ch0_pub_ns = P.ch0_rdy_ns = 0;

@@ -64,7 +64,9 @@ typedef struct PoolRec {
     uint8_t *smap;                     // its mapping; offsets as in buf (from import_lo)
     uint8_t snc;                       // salloc is not coherent (or MKW_SHADOW_CACHED=1): shadow_flush, shadow_inval
     uint32_t sgen;                     // gen_lock: every page write stamped up to this generation is in the shadow
-    volatile uint8_t stouched;         // on the touched list: the GPU may use it in the submission being recorded
+    volatile uint8_t stouched;         // on the touched list: 1 the GPU may use it in the submission being recorded, 2
+                                       // expected to (vk_mem_shadow_ahead) and not resolved yet
+    uint64_t tseen;                    // atomic: the last large submission that resolved it (vk_mem_shadow_ahead)
     uint64_t ssub;                     // shadow_lock: the submission whose shadow sync last covered it
     uint64_t sfence;                   // touch_lock: the submission recording when it went on the early list
     uint8_t shist;                     // gen_lock: one bit per shadow sync of the last 8, set when the CPU had written it
@@ -193,8 +195,12 @@ typedef struct {
     uint8_t *mbase, *base;
     LazyBase *lazy;                      // mbase is its buffer (vk_mem_lazy.c)
     uint8_t merge, eother, btried;
+    uint8_t late;                        // written in a mirror merged by bytes: the shadow gets it from the part with the
+                                         // merge (vk_mem_mmerge.c), so part is S_LATE until that one is sent
     uint64_t tnote;
+    uint64_t dlo, dhi;                   // [dlo, dhi) went back to guest memory ahead of the fence (vk_mem_wb_page)
 } SRange;
+#define S_LATE UINT64_MAX
 extern SRange *spend;                    // shadow_lock: GPU writes recorded and not copied back yet
 extern int nspend;
 extern PlatMutex touch_lock;             // innermost: after shadow_lock (vk_mem_shadow.c)
@@ -208,6 +214,10 @@ void spend_take(void);                   // shadow_lock held: the writes noted s
 void spend_take_locked(void);            // shadow_lock and touch_lock held
 void sdone_drain(void);                  // shadow_lock held: noted writes in, written-back ones out
 void wback_reset(void);                  // shadow_lock held (vk_mem_shutdown)
+void take_base(int i);                   // shadow_lock held: spend[i]'s merge base, now (vk_mem_shadow.c)
+int vk_mem_mirror_took(uint64_t addr, uint64_t size);   // this thread's last vk_mem_gpu_wrote: a merged mirror's bytes
+int vk_mem_late_ready(uint64_t lo, uint64_t hi, uint64_t fence);   // takes shadow_lock
+int mmerge_early_ranges(const uint64_t (**r)[2]);       // the guest ranges the last mmerge_early merged; replay thread
 
 // vk_mem_shadow.c parts that vk_mem_capture.c uses
 extern PlatMutex shadow_lock;

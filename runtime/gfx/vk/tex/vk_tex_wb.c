@@ -167,7 +167,7 @@ static void pre_compare(WbRead *w, const uint8_t *buf) {
 static void write_back_hits(Tex **hit, int k) {
     WbRead *rs = NULL;
     int n = 0, cap = 0, now = 0, taken = 0;
-    uint64_t done = npre ? vk_sync_fence_done() : 0, game = done;   // no cut here: a submission is done as a whole
+    uint64_t done = npre ? vk_sync_fence_done() : 0, game = npre ? vk_sync_game_done() : 0;
     for (int i = 0; i < k; i++) {
         Tex *e = hit[i];
         int n0 = n;
@@ -295,6 +295,34 @@ void vk_texture_write_back(uint64_t addr, uint64_t size) {
 // gave huge matrices, the giant triangles over Shy Guy Bazaar (#72; free roam there, the same drive: 17 of 600 frames
 // wrong, then 0).
 int vk_texture_small_dirty(void) { return __atomic_load_n(&small_pending, __ATOMIC_ACQUIRE); }
+
+// owned_lock held: each of those a wait of the game went on for, once (the first 40; vk_backend.c).
+static void small_note(const Tex *e) {
+    static struct { uint64_t addr; uint32_t w, h; } seen[40];
+    static int n;
+    for (int i = 0; i < n; i++)
+        if (seen[i].addr == e->pub.addr && seen[i].w == (uint32_t)e->t.d.width && seen[i].h == (uint32_t)e->t.d.height) return;
+    if (n == 40) return;
+    seen[n].addr = e->pub.addr, seen[n].w = (uint32_t)e->t.d.width, seen[n++].h = (uint32_t)e->t.d.height;
+    rt_log("vk: small or pitch target the CPU may read: %#llx %ux%u format %#x, %llu bytes%s, rendered by %llu",
+           (unsigned long long)e->pub.addr, e->t.d.width, e->t.d.height, e->t.d.format, (unsigned long long)e->t.L.size,
+           nvn_tex_is_linear(&e->t.d) ? " (pitch)" : "", (unsigned long long)e->gpu_fence);
+}
+
+// The newest submission up to fence that rendered into one of those not written back yet; 0: none.
+uint64_t vk_texture_small_fence(uint64_t fence) {
+    uint64_t f = 0;
+    plat_mutex_lock_shared(&owned_lock);
+    for (int i = 0; i < nowned; i++) {
+        const Tex *e = owned[i];
+        uint64_t g = __atomic_load_n(&e->gpu_fence, __ATOMIC_RELAXED);
+        if (!__atomic_load_n(&e->gpu_dirty, __ATOMIC_RELAXED) || g > fence || !wb_at_fence(&e->t.d, e->t.L.size)) continue;
+        if (g > vk_sync_game_done()) small_note(e);
+        if (g > f) f = g;
+    }
+    plat_mutex_unlock_shared(&owned_lock);
+    return f;
+}
 
 void vk_texture_write_back_small(uint64_t fence) {
     plat_mutex_lock(&wb_lock);

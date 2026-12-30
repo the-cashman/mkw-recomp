@@ -87,11 +87,34 @@ static uint64_t cand_clock;
 static PlatMutex pc_lock = PLAT_MUTEX_INIT;
 static PlatCond pc_cv = PLAT_COND_INIT;
 static int (*part_wait_fn)(uint64_t value, uint64_t timeout_ns), (*gpu_wait_fn)(uint64_t fence, uint64_t timeout_ns);
+static int (*deliver_fn)(uint64_t page, uint64_t fence);
+static int pw_waiting;   // pc_lock (read without it): reads waiting for a publication or their fence's end
 static int64_t pw_n[2], pw_ns[2], pw_back[2];   // [rt_ab()]: per MKW_AB block kind
 static int cand_find(uint64_t page);   // pc_lock: part waits, their time, and reads that waited for the whole submission
 
-void mem_early_set_part(int (*part_wait)(uint64_t value, uint64_t timeout_ns), int (*gpu_wait)(uint64_t, uint64_t)) {
-    part_wait_fn = part_wait, gpu_wait_fn = gpu_wait;
+void mem_early_set_part(int (*part_wait)(uint64_t value, uint64_t timeout_ns), int (*gpu_wait)(uint64_t, uint64_t),
+                        int (*deliver)(uint64_t page, uint64_t fence)) {
+    gpu_wait_fn = gpu_wait, deliver_fn = deliver;
+    __atomic_store_n(&part_wait_fn, part_wait, __ATOMIC_RELEASE);
+}
+
+// The game's submits held for another queue's event run as one, the first of them (nvn_qorder.c): a write watched with a
+// later one's fence is final with a part of that first one. (Every frame of a race: the cascades' page, a write of the
+// main queue's submit, was never found in its own fence.)
+#define ALIAS 256
+static struct { uint64_t fence, runs; } alias[ALIAS];   // pc_lock
+
+void mem_early_alias(uint64_t fence, uint64_t runs) {
+    plat_mutex_lock(&pc_lock);
+    alias[fence % ALIAS].fence = fence, alias[fence % ALIAS].runs = runs;
+    plat_mutex_unlock(&pc_lock);
+}
+
+void mem_early_part_wake(void) {
+    if (!__atomic_load_n(&pw_waiting, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&pc_lock);
+    plat_cond_broadcast(&pc_cv);
+    plat_mutex_unlock(&pc_lock);
 }
 
 // MKW_EARLY_READ_DRY=diff: the GPU at fence itself, not its completion (the page then is the submission's own: by the
@@ -150,6 +173,7 @@ int mem_early_part_wait(uint64_t page, uint64_t fence, uint64_t (*done)(void),
     if (on <= 0 || !RT_KNOB_ON(on) || !part_wait_fn || !done || !fwait) return 0;
     uint64_t t0 = plat_now_ns(), v = 0;
     plat_mutex_lock(&pc_lock);
+    if (alias[fence % ALIAS].fence == fence) fence = alias[fence % ALIAS].runs;
     int i = cand_find(page);
     if (i < 0) {   // a new candidate: the least recently read one gives its place
         i = 0;
@@ -158,13 +182,16 @@ int mem_early_part_wait(uint64_t page, uint64_t fence, uint64_t (*done)(void),
         cand[i].page = page, cand[i].fence = cand[i].value = 0;
     }
     cand[i].used = ++cand_clock;
+    __atomic_add_fetch(&pw_waiting, 1, __ATOMIC_ACQ_REL);
     while (!(cand[i].page == page && cand[i].fence == fence && (v = cand[i].value)) && done() < fence &&
            plat_now_ns() - t0 < 500000000ull)
-        plat_cond_wait_ns(&pc_cv, &pc_lock, 200000);   // a publication wakes it; the fence's end is polled
+        plat_cond_wait_ns(&pc_cv, &pc_lock, 200000);   // a publication or the fence's end wakes it
+    __atomic_sub_fetch(&pw_waiting, 1, __ATOMIC_ACQ_REL);
     plat_mutex_unlock(&pc_lock);
     if (v) {
         if (fence > 1) fwait(fence - 1, 500000000ull);   // the submissions before: their write-backs and callbacks
         part_wait_fn(v, 500000000ull);
+        if (deliver_fn && !deliver_fn(page, fence)) v = 0;   // the shadow's bytes; else with the whole submission
     }
     plat_mutex_lock(&pc_lock);
     int b = rt_ab() != 0;

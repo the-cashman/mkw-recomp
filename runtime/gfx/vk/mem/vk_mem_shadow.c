@@ -116,8 +116,51 @@ void shadow_fill(PoolRec *r) {
 int early_mode = -1;
 static int32_t sync_wants;   // syncs waiting for shadow_lock: the early thread lets them in before taking the next pool
 
+// MKW_SHADOW_AHEAD (default 1; "ab"; with the early syncs): when a large submission begins (vk_exec_par_ahead), the pools the
+// last large one resolved go to the early thread at once instead of each at its first use, ~0.5 ms later, when the
+// chunks are recorded: the first part waited 0.48 ms for the sync of what the early thread had not reached yet, of pools
+// of later parts too (24 karts, Ryzen 7 5700X3D). They are only expected (stouched 2) until the recording resolves them:
+// a part's sync (vk_mem_shadow_part) leaves those to the early thread, and the submission's last sync takes every one, so
+// none stays for the next. The bytes are the same by the comment above: the game wrote them before it submitted.
+static uint64_t ahead_fence;                      // atomic: the large submission being recorded
+static PoolRec **snext;                           // touch_lock: the pools it resolved, in the order of their first use
+static int nsnext, csnext;
+static int part_only;                             // replay thread (vk_mem_shadow_part)
+static uint64_t s_ahead, s_ahead_left;            // touch_lock: pools expected, and those a part's sync left
+
+void vk_mem_shadow_part(int on) { part_only = on; }
+
+static void ahead_note(PoolRec *r, uint64_t f) {
+    if (!f || f != __atomic_load_n(&ahead_fence, __ATOMIC_ACQUIRE) || __atomic_load_n(&r->tseen, __ATOMIC_RELAXED) == f ||
+        __atomic_exchange_n(&r->tseen, f, __ATOMIC_ACQ_REL) == f)
+        return;
+    plat_mutex_lock(&touch_lock);
+    if (nsnext == csnext) vk_mem_grow((void **)&snext, &csnext, sizeof *snext);
+    snext[nsnext++] = r;
+    plat_mutex_unlock(&touch_lock);
+}
+
+void vk_mem_shadow_ahead(uint64_t fence) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("SHADOW_AHEAD", "1");
+    if (!__atomic_load_n(&shadow_live, __ATOMIC_ACQUIRE) || early_mode <= 0 || !RT_KNOB_ON(early_mode)) return;
+    plat_mutex_lock(&touch_lock);
+    __atomic_store_n(&ahead_fence, fence, __ATOMIC_RELEASE);
+    int go = RT_KNOB_ON(on);
+    for (int i = nsnext - 1; i >= 0 && go; i--) {   // the early thread takes the last first
+        PoolRec *r = snext[i];
+        if (r->stouched || __atomic_load_n(&r->ssub, __ATOMIC_RELAXED) == fence) continue;
+        if (nstouch == cstouch) vk_mem_grow((void **)&stouch, &cstouch, sizeof *stouch);
+        stouch[nstouch++] = r, r->sfence = fence, r->stouched = 2, s_ahead++;
+    }
+    nsnext = 0;
+    if (nstouch) plat_cond_signal(&touch_cv);
+    plat_mutex_unlock(&touch_lock);
+}
+
 void shadow_touch(PoolRec *r) {
     uint64_t f = vk_exec_recording_fence();
+    ahead_note(r, f);
     if (f && __atomic_load_n(&r->ssub, __ATOMIC_RELAXED) == f) return;
     int early = f && early_mode > 0 && RT_KNOB_ON(early_mode);
     plat_mutex_lock(&touch_lock);
@@ -131,8 +174,8 @@ void shadow_touch(PoolRec *r) {
             if (nslate == cslate) vk_mem_grow((void **)&slate, &cslate, sizeof *slate);
             slate[nslate++] = r;
         }
-        r->stouched = 1;
     }
+    r->stouched = 1;   // (from 2: expected, on the list already, and used now)
     plat_mutex_unlock(&touch_lock);
 }
 
@@ -144,6 +187,8 @@ void shadow_forget(PoolRec *r) {
         if (stouch[i] == r) { stouch[i] = stouch[--nstouch]; break; }
     for (int i = 0; i < nslate; i++)
         if (slate[i] == r) { slate[i] = slate[--nslate]; break; }
+    for (int i = 0; i < nsnext; i++)
+        if (snext[i] == r) { memmove(snext + i, snext + i + 1, sizeof *snext * (size_t)(--nsnext - i)); break; }
     plat_mutex_unlock(&touch_lock);
     spend_take();
     cap_forget(r);
@@ -168,7 +213,22 @@ static int spend_old(uint64_t a, uint64_t b) {
 }
 
 // A pending write that keeps the CPU's bytes out of the shadow: one of a part already submitted, or any without merge.
-static int spend_blocks(const SRange *e) { return !e->merge || e->part != s_part; }
+// The GPU has been sent nothing that changes the shadow under e: its part is being recorded, or its bytes come with a
+// merge in a later one (S_LATE).
+static int spend_unsent(const SRange *e) { return e->part == s_part || e->part == S_LATE; }
+static int spend_blocks(const SRange *e) { return !e->merge || !spend_unsent(e); }
+
+// shadow_lock held, the game ahead of the GPU (MKW_FENCE_EARLY): 1 when [lo, hi) holds bytes the shadow does not.
+static int cpu_newer(const PoolRec *r, uint64_t lo, uint64_t hi, const uint8_t *src) {
+    uint8_t g[4096];
+    for (uint64_t x = lo, y; x < hi; x = y) {
+        y = (x & ~0xfffull) + 0x1000 < hi ? (x & ~0xfffull) + 0x1000 : hi;
+        if (!src && mem_trapped(x)) continue;
+        if (!src) mem_copy_out(g, x, y - x);
+        if (memcmp(src ? src + (x - lo) : g, r->smap + (x - r->import_lo), y - x)) return 1;
+    }
+    return 0;
+}
 
 // shadow_lock held: [lo, hi) merged in by bytes when every blocking pending write over it has a base; 0: skipped.
 static int shadow_merge(PoolRec *r, uint64_t lo, uint64_t hi, const uint8_t *src) {
@@ -176,6 +236,13 @@ static int shadow_merge(PoolRec *r, uint64_t lo, uint64_t hi, const uint8_t *src
     uint8_t *bases[MAXB];
     uint64_t blo[MAXB];
     int n = 0;
+    // The merge goes by what the GPU changed, so it comes after that submission's GPU work: its bytes landing after the
+    // CPU's, written once the game was told it had finished, would pass for the later ones. A race never gets here
+    // (24 karts, 0 bytes merged in): the game keeps what it writes apart from what the GPU writes.
+    uint64_t f = 0;
+    for (int j = 0; j < nspend && race_on == 2; j++)
+        if (spend[j].lo < hi && spend[j].hi > lo && spend_blocks(&spend[j]) && spend[j].fence > f) f = spend[j].fence;
+    if (f && f < sync_fence && f > vk_sync_game_done() && cpu_newer(r, lo, hi, src)) race_wait(f);
     for (int j = 0; j < nspend; j++) {
         const SRange *e = &spend[j];
         if (e->lo >= hi || e->hi <= lo || !spend_blocks(e)) continue;
@@ -201,7 +268,7 @@ static int shadow_merge(PoolRec *r, uint64_t lo, uint64_t hi, const uint8_t *src
 static void base_follow(PoolRec *r, uint64_t a, uint64_t b) {
     for (int i = 0; i < nspend; i++) {
         const SRange *e = &spend[i];
-        if (e->part != s_part || !e->mbase || e->lo >= b || e->hi <= a) continue;
+        if (!spend_unsent(e) || !e->mbase || e->lo >= b || e->hi <= a) continue;
         uint64_t lo = e->lo > a ? e->lo : a, hi = e->hi < b ? e->hi : b;
         if (e->lazy) {   // the base's pages there into its buffer first; the check copy follows too
             lazy_materialize(e->lazy, lo, hi);
@@ -369,7 +436,7 @@ static void sync_pools(PoolRec **rs, int n, uint64_t fence, uint64_t sub) {
 // shadow_lock held: the base of spend[i], the shadow's bytes now (s_based and s_nobase count it). Once: a range over
 // MERGE_MAX has none, and each early look retaking it brought n_want to 0 and ended early_bases before the ranges after
 // it (ebn1: ~400 such takes and ~300 MiB of bases left to the sync before the submit per 60 frames).
-static void take_base(int i) {
+void take_base(int i) {
     SRange *e = &spend[i];
     e->btried = 1;
     // Lazy (MKW_LAZY_BASE) when no pending write of another part is over it: its GPU bytes would be in the shadow and
@@ -406,12 +473,12 @@ static void early_bases(void) {   // shadow_lock held
     int any = RT_KNOB_ON(any_mode);
     for (int i = 0; i < nspend && n_want; i++) {
         const SRange *e = &spend[i];
-        if (e->part != s_part || !e->merge || e->btried || !e->pool ||
+        if (!spend_unsent(e) || !e->merge || e->btried || !e->pool ||
             (!any && (e->pool->ssub != e->fence || e->pool->stouched)))
             continue;
         int other = 0;
         for (int j = 0; j < nspend && !other; j++)
-            if (spend[j].part != s_part && spend[j].lo < e->hi && spend[j].hi > e->lo)
+            if (!spend_unsent(&spend[j]) && spend[j].lo < e->hi && spend[j].hi > e->lo)
                 other = spend[j].lo == e->lo && spend[j].hi == e->hi ? 2 : 1;
         if (other) {
             spend[i].eother = (uint8_t)other;
@@ -465,7 +532,26 @@ static void early_main(void *arg) {
     }
 }
 
-void vk_mem_shadow_sync(uint64_t fence) {
+// shadow_lock held: the pools this sync takes into sbatch, off the lists; their number.
+static int touched_take(void) {
+    plat_mutex_lock(&touch_lock);
+    int n = nstouch + nslate, left = 0;
+    if (n > cbatch) {
+        cbatch = n * 2;
+        free(sbatch);
+        if (!(sbatch = malloc(sizeof *sbatch * (size_t)cbatch))) rt_fatal("vk: out of memory (shadow sync)");
+    }
+    n = 0;
+    for (int i = 0; i < nstouch; i++)
+        if (part_only && stouch[i]->stouched == 2) stouch[left++] = stouch[i];   // MKW_SHADOW_AHEAD: not used so far
+        else sbatch[n++] = stouch[i];
+    for (int i = 0; i < nslate; i++) sbatch[n++] = slate[i];
+    nstouch = left, nslate = 0, s_ahead_left += (uint64_t)left;
+    plat_mutex_unlock(&touch_lock);
+    return n;
+}
+
+void vk_mem_shadow_sync(uint64_t fence, int last) {
     if (!__atomic_load_n(&shadow_live, __ATOMIC_ACQUIRE)) return;
     uint64_t t0 = qpc();
     __atomic_add_fetch(&sync_wants, 1, __ATOMIC_ACQ_REL);
@@ -494,17 +580,7 @@ void vk_mem_shadow_sync(uint64_t fence) {
     cap_apply(sub);   // the CPU's writes as they were at each submit up to this one (vk_mem_capture.c)
     uint64_t t1 = qpc();
     s_t_cap += t1 - tl;
-    plat_mutex_lock(&touch_lock);
-    int n = nstouch + nslate;
-    if (n > cbatch) {
-        cbatch = n * 2;
-        free(sbatch);
-        if (!(sbatch = malloc(sizeof *sbatch * (size_t)cbatch))) rt_fatal("vk: out of memory (shadow sync)");
-    }
-    memcpy(sbatch, stouch, sizeof *sbatch * (size_t)nstouch);
-    memcpy(sbatch + nstouch, slate, sizeof *sbatch * (size_t)nslate);
-    nstouch = nslate = 0;
-    plat_mutex_unlock(&touch_lock);
+    int n = touched_take();
     if (n) sync_pools(sbatch, n, fence, sub);
     t1 = qpc();
     // The bases of this part's ranges: the shadow as the part is submitted with it.
@@ -513,6 +589,9 @@ void vk_mem_shadow_sync(uint64_t fence) {
     spend_take_locked();
     uint64_t part = s_part++;
     plat_mutex_unlock(&touch_lock);
+    if (last)   // the merges go with this part (vk_mem_mirror_end)
+        for (int i = 0; i < nspend; i++)
+            if (spend[i].part == S_LATE && spend[i].fence == fence) spend[i].part = part;
     for (int i = 0; i < nspend; i++)
         if (spend[i].part == part && spend[i].merge && !spend[i].btried) {
             int why = 2;
@@ -530,6 +609,8 @@ void vk_mem_shadow_sync(uint64_t fence) {
         }
     s_t_base += qpc() - t1;
     n_want = n_early_base = 0;
+    for (int i = 0; i < nspend && !last; i++)   // the ranges a later part sends
+        if (spend[i].part == S_LATE) n_want += !spend[i].btried, n_early_base += spend[i].mbase != NULL;
     if (lost_on > 0) lost_check();
     s_ticks += qpc() - t0;
     plat_mutex_unlock(&shadow_lock);
@@ -554,6 +635,12 @@ void shadow_log(uint64_t frame) {
            "merge bases %.2f; waiting for shadow_lock %.2f; early syncs %.2f (%llu pools, in the steps above; %llu early bases)",
            qpc_ms(s_t_cap), qpc_ms(s_t_query), qpc_ms(s_t_copy), qpc_ms(s_t_base), qpc_ms(s_t_lock), qpc_ms(s_t_early),
            (unsigned long long)s_early, (unsigned long long)s_early_bases);
+    plat_mutex_lock(&touch_lock);
+    if (s_ahead)
+        rt_log("mem: shadow pools synced ahead of their first use since the last line: %llu expected, %llu left to the early "
+               "thread by a part's sync (MKW_SHADOW_AHEAD)", (unsigned long long)s_ahead, (unsigned long long)s_ahead_left);
+    s_ahead = s_ahead_left = 0;
+    plat_mutex_unlock(&touch_lock);
     s_t_cap = s_t_query = s_t_copy = s_t_base = s_t_lock = s_t_early = s_early = s_early_bases = 0;
     if (merge_mode > 0)
         rt_log("mem: shadow merge since the last line: %llu written ranges with a base (%.1f MiB), %llu over %llu MiB "
@@ -588,7 +675,7 @@ void shadow_log(uint64_t frame) {
 void shadow_reset(void) {
     plat_mutex_lock(&shadow_lock);
     plat_mutex_lock(&touch_lock);
-    nstouch = nslate = 0;
+    nstouch = nslate = nsnext = 0;
     plat_mutex_unlock(&touch_lock);
     wback_reset();
     s_live_n = s_live_bytes = 0;

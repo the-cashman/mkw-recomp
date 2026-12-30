@@ -353,7 +353,13 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     int pt = vk_pt_enabled();
     if (vk_spec_census_on()) spec_census(ex, cs, NVN_STAGE_CS);
     if (pt && vk_pt_draw_mode()) vk_pt_draw(ex->cb, cs, NULL);
-    else if (pt) vk_pt_mark(ex->cb, 1u << 31 | (uint32_t)(ex->prog->serial & 0x7fffffff));
+    else if (pt) {
+        if (vk_pt_listing()) {
+            const uint8_t *k = gfx_shader_key(cs);
+            vk_pt_label("%02x%02x%02x%02x %dx%dx%d", k[0], k[1], k[2], k[3], d->x, d->y, d->z);
+        }
+        vk_pt_mark(ex->cb, 1u << 31 | (uint32_t)(ex->prog->serial & 0x7fffffff));
+    }
     dispatch_first_store(ex, cs, d);
     vk_cs_hash(ex, d->caller, 0, 0);   // MKW_CS_HASH (diag/vk_cs_hash.c)
     uint32_t crumb = vk_crumb_begin(ex->cb, VK_CRUMB_DISPATCH, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z, 0, NULL, 0);
@@ -421,6 +427,18 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
     if (vk_rtstats_on) vk_rtstats_dispatch(ex, info);
 }
 
+// MKW_FENCE_CUT: a uniform update after the cut. Its bytes are in the command, so the game's memory gets them with the
+// cut's side effects, as the CPU's write the next frame's sync takes up, and not back from the GPU at the end.
+typedef struct { uint64_t dst, size; uint8_t data[]; } TailUpdate;
+
+static void tail_update_cb(void *arg) {   // completion thread
+    TailUpdate *t = arg;
+    mem_thaw(t->dst, t->size);
+    memcpy((void *)(uintptr_t)t->dst, t->data, t->size);
+    mem_mark(t->dst, t->size);
+    free(t);
+}
+
 static void op_update_ub(VkExec *ex, const p_update_ub *u) {
     if (!u->size) return;
     VkMemSpan sp;
@@ -435,11 +453,20 @@ static void op_update_ub(VkExec *ex, const p_update_ub *u) {
     uint32_t crumb = vk_crumb_op(ex->cb, "uniform buffer update", u->size, 0);   // #43: commands between marks
     vkCmdCopyBuffer(ex->cb, b, sp.buffer, 1, &cp);
     vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
-    vk_mem_gpu_wrote(&sp, u->size);
+    int tail = vk_exec_tail && sp.pool && !nvn_gpu_only(u->dst);
+    if (!tail) vk_mem_gpu_wrote(&sp, u->size);
     vk_usnap_drop(u->dst, u->size);
     ex->recorded++;
     vk_mem_count(sp.cls, VK_MUSE_GPU_WRITE, u->size);
-    note_written(ex, u->dst, u->size);
+    if (tail) {
+        TailUpdate *t = malloc(sizeof *t + u->size);
+        if (!t) rt_fatal("vk: out of memory");
+        t->dst = u->dst, t->size = u->size;
+        memcpy(t->data, u->data, u->size);
+        vk_completion_add_game(ex->fence, tail_update_cb, t);
+    } else {
+        note_written(ex, u->dst, u->size);
+    }
     upd_note(ex, u);
 }
 

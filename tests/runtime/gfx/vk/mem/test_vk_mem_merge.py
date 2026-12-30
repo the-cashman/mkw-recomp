@@ -53,7 +53,6 @@ static int rt_knob(const char *name, const char *def) {
 #define RT_KNOB_ON(m) (m)
 static void rt_log(const char *fmt, ...) { (void)fmt; }
 static int mem_early_waits(void) { return 1; }
-static int mem_fence_early;
 static uint64_t qpc(void) { return 0; }
 static uint64_t thaws;
 static void mem_thaw(uint64_t a, uint64_t n) { (void)a, (void)n; thaws++; }
@@ -65,6 +64,15 @@ static void mem_thaw_pages(uint64_t base, const uint64_t *bits, uint64_t n) {
 static uint64_t trapped_page;   // merge_in: this page is trapped
 static int mem_trapped(uint64_t x) { return (x & ~0xfffull) == trapped_page; }
 static void mem_copy_out(uint8_t *dst, uint64_t addr, uint64_t len) { memcpy(dst, (const void *)(uintptr_t)addr, len); }
+// MKW_FENCE_EARLY: pages of even number are watched and take the masked bytes of a write-back in one go
+static int mem_fence_early, puts_;
+static int mem_early_put(uint64_t a, const uint8_t *src, uint64_t n, const uint64_t *mask) {
+    if (a >> 12 & 1) return 0;
+    for (uint64_t i = 0; i < n; i++) if (mask[i / 64] >> (i % 64) & 1) ((uint8_t *)(uintptr_t)a)[i] = src[i];
+    return ++puts_;
+}
+static int mem_early_logging(void) { return 0; }
+static uint64_t kern_now_ns(void) { return 0; }
 static int par_threads, par_items;
 static void vk_wb_par(int n, void (*fn)(void *, int), void *ctx) { for (int i = 0; i < n; i++) fn(ctx, i), par_items++; }
 static int vk_wb_par_threads(void) { return par_threads; }
@@ -187,12 +195,14 @@ static int batched(uint64_t off, uint64_t size, int every) {   // the GPU change
 
 int main(int argc, char **argv) {
     const char *w = argv[1];
+    mem_fence_early = argc > 5;
     if (!strcmp(w, "back")) {
         int impl = atoi(argv[2]), cw = atoi(argv[3]), lazy = atoi(argv[4]), bad = 0, n = 0;
         static const uint64_t sizes[] = {1, 63, 64, 65, 4095, 4096, 4097, 9000, 70000};
         for (int r = 0; r < 4; r++)
             for (unsigned k = 0; k < sizeof sizes / sizeof *sizes; k++)
                 for (uint64_t off = 0; off < 4096; off += 1361) bad += !one(impl, cw, lazy, off, sizes[k]), n++;
+        if (mem_fence_early != (puts_ != 0)) bad = n;
         printf("%d of %d\n", n - bad, n);
     } else if (!strcmp(w, "sliced")) {
         par_threads = 1;
@@ -260,6 +270,13 @@ def run(exe: Path, *args: str, **env: str) -> list[str]:
 @pytest.mark.parametrize("lazy", [0, 1], ids=["base", "lazy"])
 def test_write_back_matches_the_reference(exe: Path, impl: int, cw: int, lazy: int) -> None:
     assert run(exe, "back", str(impl), str(cw), str(lazy)) == ["144 of 144"]
+
+
+@pytest.mark.parametrize("cw", ["0", "1"], ids=["gpu-wins", "cpu-wins"])
+@pytest.mark.parametrize("lazy", ["0", "1"], ids=["base", "lazy"])
+def test_watched_pages_take_the_same_bytes(exe: Path, cw: str, lazy: str) -> None:
+    # MKW_FENCE_EARLY: a page under the next submission's watch gets them through mem_early_put, by mask
+    assert run(exe, "back", "1", cw, lazy, "early") == ["144 of 144"]
 
 
 @pytest.mark.parametrize("simd", ["0", "1"])

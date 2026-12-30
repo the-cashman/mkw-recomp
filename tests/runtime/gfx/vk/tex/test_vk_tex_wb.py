@@ -58,6 +58,8 @@ static void plat_mutex_lock_shared(PlatMutex *m) { (void)m; }
 static void plat_mutex_unlock_shared(PlatMutex *m) { (void)m; }
 static int vk_texture_small_dirty(void) { return small_pending; }
 static uint64_t vk_sync_fence_done(void) { return fence_now; }
+static uint64_t game_now;   // the GPU is past the cut of this one (MKW_FENCE_CUT)
+static uint64_t vk_sync_game_done(void) { return game_now > fence_now ? game_now : fence_now; }
 static int wb_at_fence(const nvn_texdesc *d, uint64_t n) { (void)d; return n <= 65536; }
 static int nvn_tex_is_linear(const nvn_texdesc *d) { (void)d; return 1; }
 static uint32_t mip(int v, uint32_t l) { return (uint32_t)v >> l; }
@@ -110,12 +112,7 @@ int main(int argc, char **argv) {
     render(0, 11, 5);
     vk_texture_wb_prerecord(1, 5, !strcmp(c, "cut"));
     if (!strcmp(c, "twice")) vk_texture_wb_prerecord(1, 5, 0);
-    if (!strcmp(c, "cut") || !strcmp(c, "end")) {   // the GPU is past the cut of 5, which is not done as a whole
-        WbRead *rs = NULL;
-        int n = 0, cap = 0;
-        printf("%d", pre_take(&tx[0], 4, 5, &rs, &n, &cap));
-        return 0;
-    }
+    if (!strcmp(c, "cut") || !strcmp(c, "end")) game_now = 5;   // the GPU is past the cut of 5, not done as a whole
     if (!strcmp(c, "again")) {   // rendered again by the next submission, which copies it too
         render(0, 22, 6);
         vk_texture_wb_prerecord(1, 6, 0);
@@ -127,7 +124,7 @@ int main(int argc, char **argv) {
         printf("%d", live);
         return 0;
     }
-    fence_now = strcmp(c, "early") ? 5 : 4;
+    fence_now = strcmp(c, "early") && !game_now ? 5 : 4;
     at_fence(0);
     printf("%d %d %d %d %d", tx[0].storage, copies, flushes, live, tx[0].gpu_dirty);
     return 0;
@@ -148,8 +145,8 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         ("twice", "11 1 0 0 0"),  # asked again at the submission's end: not copied again
         ("off", "11 1 1 0 0"),  # as before: a batch of its own after the fence
         ("early", "11 2 1 1 0"),  # the GPU has not made the submission's copy yet: one is made and waited for
-        ("cut", "1"),  # recorded before the cut: there at the cut
-        ("end", "0"),  # recorded at the end: not before the whole submission is done
+        ("cut", "11 1 0 0 0"),  # recorded before the cut: there at the cut
+        ("end", "11 2 1 1 0"),  # recorded at the end: not before the whole submission is done, as "early"
         ("again", "22 2 0 1"),  # the newer render goes back; the first copy's staging is freed later
     ],
 )

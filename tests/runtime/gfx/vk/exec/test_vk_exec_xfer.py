@@ -142,6 +142,9 @@ typedef int PlatMutex;
 #define RT_KNOB_ON(m) ((m) == 1)
 static int gpu_end_mode(void) { return 1; }
 static int nvn_report_at_submit(void) { return 1; }
+#define RT_TICK_HZ 31250000u
+static uint64_t rest_ns;   // MKW_FENCE_CUT: the GPU's work after the cut
+static uint64_t vk_sync_cut_rest_ns(void) { return rest_ns; }
 static uint64_t rt_ticks(void) { return 150; }
 static void write_counter(uint64_t addr, uint64_t counter) { (void)addr, (void)counter; }
 static uint64_t marked, bytes;
@@ -160,6 +163,8 @@ int main(void) {
     uint64_t rec[2] = {0, 90};
     report(rec, 90);   // 50 ticks after the fence's last one
     report(rec, 90);   // now holds another value: a later submit's
+    rest_ns = 3200, rec[1] = 90;   // at a cut, 100 ticks before the submission's end
+    report(rec, 90);
     return 0;
 }
 """
@@ -171,7 +176,7 @@ def test_a_timestamp_moved_at_the_fence_marks_its_page(tmp_path: Path) -> None:
         + srccut.function(SOURCE, "static void counter_cb(")
     )  # fmt: skip
     r = srccut.run(srccut.build(tmp_path, COUNTER, {"counter.inc": cut}))
-    assert r.stdout.splitlines() == ["140 1 8", "140 0 0"], r.stderr
+    assert r.stdout.splitlines() == ["140 1 8", "140 0 0", "240 1 8"], r.stderr
 
 
 DROPPED = r"""
