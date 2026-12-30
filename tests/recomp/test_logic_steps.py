@@ -20,6 +20,7 @@
 - the kart's springs (a drift's angle, its body's lean) follow the curve of 60 Hz at every rate;
 - of 1.9.0's rows, an `== 1` read after its counter's add goes with a plain tick, and what a hand line completes is
   there with it;
+- a 1/60 multiplied by the image's steps stays as it is: the water flows and the grass drifts as far at any rate;
 - a site whose replacement breaks the generator's flag rule (one flag word, the original's kind) is left out.
 
 Usage: uv run pytest tests/recomp/test_logic_steps.py
@@ -318,6 +319,29 @@ def test_190_holds_on_1_say_they_read_a_tick0_before_its_add() -> None:
             counters = [frames.get(f"main+{a}") for a in re.findall(r"0x[0-9a-f]+", note)]
             if any(c and c[1] == "tick0" for c in counters):
                 assert "read before the add" in note, site
+
+
+def test_a_sixtieth_times_the_images_steps_stays_as_it_is() -> None:
+    """float(interval) loads the image's length in 60 Hz frames, so a 1/60 it is multiplied by must not load 1/N too."""
+    steps = [int(r[0][5:], 16) for r in rows_190("logic-steps-190.tsv") if r[3] == "STEP"]
+    for site, form, _ in rows_190("logic-interval-190.tsv"):
+        if "scvtf" in form or "loadf" in form:
+            assert not [hex(s) for s in steps if abs(s - int(site[5:], 16)) < 0x400], site
+
+
+@pytest.mark.parametrize("rate", [40, 60, 90, 120, 144, 240])
+@pytest.mark.parametrize(("interval", "sixtieth"), [("55294c", "5529b8"), ("da1dc", "da1e4")])
+def test_water_flows_and_grass_drifts_as_far_in_a_second_at_any_rate(interval: str, sixtieth: str, rate: int) -> None:
+    """The flow of the water (main+0x5528f0) and the drift of the grass (main+0xda130) go by speed * steps * 1/60 an
+    image. With both factors taken from the image they ran at 60 / N of their speed, half of it at 120 Hz."""
+    text = (ROOT / "recomp" / "patches-mkw-190.txt").read_text(encoding="utf-8")
+    page = {0: 1 / max(rate, 60), 24: 60 / rate}  # LogicData.step (of a long image's 1/60 s steps) and frames60f
+
+    def loads(site: str, game: float) -> float:
+        found = re.search(rf"^site logichz main {site} [0-9a-f]{{8}} @page:x\d+ ([0-9a-f]{{8}})", text, re.M)
+        return page[(int(found[1], 16) >> 10 & 0xFFF) * 4] if found else game
+
+    assert rate * loads(interval, 1.0) * loads(sixtieth, 1 / 60) == pytest.approx(1.0)
 
 
 def test_190_lines_that_complete_each_other_are_all_there() -> None:
