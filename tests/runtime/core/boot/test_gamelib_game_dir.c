@@ -11,6 +11,8 @@
 
 #include "cfg.h"
 #include "gamelib.h"
+#include "gamelib_b.h"
+#include "host.h"
 #include "platform/platform.h"
 #include "sysinfo.h"
 
@@ -25,6 +27,12 @@ void rt_fatal(const char *fmt, ...) {
     va_end(ap);
     exit(2);
 }
+// the comparison of builds (MKW_GAMELIB_B) and the huge pages stay off here
+int rt_ab(void) { return 0; }
+int64_t frame_ab_clock_us(void) { return -1; }
+void rt_dispatch_side(int k) { (void)k; }
+uint64_t plat_now_ns(void) { return 0; }
+uint64_t plat_code_huge(const void *code, uint64_t bytes) { (void)code, (void)bytes; return 0; }
 int plat_exe_path(char *out, size_t cap) { return snprintf(out, cap, "%s", exe) < (int)cap; }
 void plat_mutex_lock(PlatMutex *m) { (void)m; }
 void plat_mutex_unlock(PlatMutex *m) { (void)m; }

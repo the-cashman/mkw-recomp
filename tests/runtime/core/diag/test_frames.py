@@ -36,6 +36,7 @@ static int rt_ab(void) { return 1; }
 static unsigned rt_trace;
 #define RT_TRACE_PERF 1u
 static uint64_t perf_gpu_busy_total(void) { static uint64_t t; return t += 6500000; }
+static int rt_gamelib_side(void) { return -1; }   // no other build of the game code
 static int cpuctr_on(void) { return 0; }
 static void cpuctr_take(uint64_t v[CPUCTR_N][CPUCTR_V]) { (void)v; }
 static FILE *out;

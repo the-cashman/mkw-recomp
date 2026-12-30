@@ -9,6 +9,7 @@
 #include <stdio.h>
 
 #include "cfg.h"
+#include "gamelib_b.h"
 #include "host.h"
 #include "prof.h"
 #include "platform/platform.h"
@@ -37,6 +38,7 @@ static int frames_open(void) {
     if (cpuctr_on())
         for (int c = 0; c < CPUCTR_N; c++)
             for (int v = 0; v < CPUCTR_V; v++) fprintf(out, "\t%s_%s", cls[c], val[v]);
+    if (rt_gamelib_side() >= 0) fputs("\tlib", out);   // MKW_GAMELIB_B: the build of this frame
     fputc('\n', out);
     rt_log("frames: one row per present to %s", path);
     return 1;
@@ -63,6 +65,7 @@ void frames_row(uint64_t frame, uint64_t interval_ns, const uint64_t wait_ns[], 
         for (int c = 0; c < CPUCTR_N; c++)
             for (int k = 0; k < CPUCTR_V; k++) fprintf(out, "\t%llu", (unsigned long long)(v[c][k] / div_by[k]));
     }
+    if (rt_gamelib_side() >= 0) fprintf(out, "\t%d", rt_gamelib_side());
     fputc('\n', out);
     if (frame % 60 == 0) fflush(out);
 }

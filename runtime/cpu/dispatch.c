@@ -11,6 +11,7 @@
 // locks or per-thread caches. Host (HLE) functions at addresses outside the modules live in a small hash table that
 // is also fixed at init; they are looked up only after the flat table misses.
 #include "dispatch.h"
+#include "gamelib_b.h"
 #include "host.h"
 #include "platform/platform.h"
 
@@ -36,6 +37,12 @@ static const RtModule *g_mods[MAX_MODULES];   // sorted by base
 static int g_nmods;
 static bool g_ready;
 static uint64_t g_table_bytes, g_functions;
+
+// Other builds of the same functions (gamelib.c MKW_GAMELIB_B): each its table over the same range from the same anchor,
+// so rt_dispatch_side changes D.slot alone and a call under way sees one table or another.
+static const RtModule (*g_others)[MAX_MODULES_B];
+static int g_nothers;
+static const uint32_t *g_side[GAMELIB_MAX_B + 1];
 
 static struct { uint64_t addr; GuestFn fn; } g_host[HOST_CAP];
 static uint8_t g_seen[HOST_CAP];   // this host function has been looked up, for rt_host_uncalled
@@ -181,6 +188,39 @@ static void table_seal(void *p, uint64_t bytes) {
     if (!plat_mem_protect((uint64_t)(uintptr_t)p, bytes, PLAT_PROT_READ)) rt_fatal("dispatch: sealing the table failed");
 }
 
+void rt_dispatch_others(int n, const RtModule (*mods)[MAX_MODULES_B]) {
+    if (g_ready) rt_fatal("rt_dispatch_others after rt_dispatch_init");
+    g_others = mods, g_nothers = n;
+}
+
+void rt_dispatch_side(int k) {
+    if (k >= 0 && k <= g_nothers && g_side[k]) __atomic_store_n(&D.slot, g_side[k], __ATOMIC_RELAXED);
+}
+
+// Another build has the functions of the first, start by start; its host range joins [*lo, *hi].
+static void check_other(const RtModule *mods, const RtModule *other, int count, uintptr_t *lo, uintptr_t *hi) {
+    for (int i = 0; i < count; i++) {
+        const RtModule *a = &mods[i], *b = &other[i];
+        if (a->base != b->base || a->size != b->size || a->count != b->count ||
+            memcmp(a->addrs, b->addrs, a->count * sizeof *a->addrs))
+            rt_fatal("dispatch: %s of another build has other functions", a->name);
+        for (uint64_t k = 0; k < b->count; k++) {
+            uintptr_t f = (uintptr_t)b->fns[k];
+            if (f < *lo) *lo = f;
+            if (f > *hi) *hi = f;
+        }
+    }
+}
+
+static uint32_t *table_fill(const RtModule *mods, int count, uint64_t bytes, uint64_t lo, uintptr_t anchor) {
+    uint32_t *slot = table_alloc(bytes);
+    if (!slot) rt_fatal("dispatch: cannot allocate a %llu-byte table", (unsigned long long)bytes);
+    for (int i = 0; i < count; i++)
+        for (uint64_t k = 0; k < mods[i].count; k++)
+            slot[(mods[i].addrs[k] - lo) >> 2] = (uint32_t)((uintptr_t)mods[i].fns[k] - anchor);
+    return slot;
+}
+
 void rt_dispatch_init(const RtModule *mods, int count) {
     if (g_ready) rt_fatal("rt_dispatch_init called twice");
     if (count <= 0 || count > MAX_MODULES) rt_fatal("rt_dispatch_init: %d modules", count);
@@ -218,6 +258,7 @@ void rt_dispatch_init(const RtModule *mods, int count) {
             if (m->addrs[m->count - 1] + 4 > hi) hi = m->addrs[m->count - 1] + 4;
         }
     }
+    for (int i = 0; i < g_nothers; i++) check_other(mods, g_others[i], count, &host_lo, &host_hi);
     if (hi <= lo) rt_fatal("dispatch: no functions in any module");
     if (hi - lo > TABLE_SPAN_LIMIT)
         rt_fatal("dispatch: modules span %#llx guest bytes, over the %#llx the flat table allows",
@@ -233,14 +274,15 @@ void rt_dispatch_init(const RtModule *mods, int count) {
                      module_at(g_host[h].addr)->name);
 
     uint64_t slots = (hi - lo) >> 2, bytes = (slots * 4 + 0xFFFF) & ~0xFFFFull;
-    uint32_t *slot = table_alloc(bytes);
-    if (!slot) rt_fatal("dispatch: cannot allocate a %llu-byte table", (unsigned long long)bytes);
-    for (int i = 0; i < g_nmods; i++) {
-        const RtModule *m = g_mods[i];
-        for (uint64_t k = 0; k < m->count; k++)
-            slot[(m->addrs[k] - lo) >> 2] = (uint32_t)((uintptr_t)m->fns[k] - anchor);
-        g_functions += m->count;
+    for (int i = 0; i < g_nothers; i++) {   // before the first: the originals that plugins get are the first build's
+        uint32_t *s = table_fill(g_others[i], count, bytes, lo, anchor);
+        apply_overrides(s, lo, slots, anchor);
+        table_seal(s, bytes);
+        g_side[i + 1] = s;
     }
+    uint32_t *slot = table_fill(mods, count, bytes, lo, anchor);
+    for (int i = 0; i < count; i++) g_functions += mods[i].count;
+    g_side[0] = slot;
     apply_overrides(slot, lo, slots, anchor);
     table_seal(slot, bytes);
 
