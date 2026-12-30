@@ -8,6 +8,7 @@
 #include "cfg.h"
 #include "dispatch.h"
 #include "gamelib.h"
+#include "gamelib_b.h"
 #include "host.h"
 #include "platform/platform.h"
 
@@ -19,11 +20,40 @@ static const char *check(const RtGame *g) {
     return NULL;
 }
 
+// A library built to write a compiler profile (-fprofile-generate, with a mkwgame_profile_write of its own) has its own
+// counts apart from the runtime's; plat_exit leaves by _exit, which runs no library's destructor.
+static int (*profile_write[GAMELIB_MAX_B + 1])(void);
+static int nprofile;
+
+static void note_profile(void *lib) {
+    int (*w)(void) = (int (*)(void))plat_lib_sym(lib, "mkwgame_profile_write");
+    if (w && nprofile <= GAMELIB_MAX_B) profile_write[nprofile++] = w;
+}
+
+void rt_gamelib_exit(void) {
+    for (int i = 0; i < nprofile; i++) rt_log("gamelib: profile written: %d", profile_write[i]());
+}
+
 // The library in the selected game folder, its tables if they suit this runtime; why not in *why.
-static const RtGame *load_library(const char **why) {
-    char path[PLAT_PATH_MAX * 2];
+// MKW_GAMELIB_HUGE=N[,N...]: the first N MiB of each build's code (the library's, then those of MKW_GAMELIB_B) on 2 MiB
+// pages; the hot functions come first (build.py hot_first, or llvm-bolt, which moves them into a segment of their own: the
+// one with main's first function, which runs every frame, is the one taken). 0: as mapped from the file.
+static void huge_pages(const RtGame *g) {
+    const void *code = (const void *)(uintptr_t)g->modules[0].fns[0];
+    for (uint64_t i = 0; i < *g->modules[0].count && i < 64; i++)
+        if (g->modules[0].addrs[i] == g->modules[0].base + 0x100) code = (const void *)(uintptr_t)g->modules[0].fns[i];
+    static int build;
+    const char *e = cfg_get("MKW_GAMELIB_HUGE");
+    for (int i = build++; e && i > 0; i--) e = strchr(e, ',') ? strchr(e, ',') + 1 : NULL;
+    double mib = e ? atof(e) : 0;
+    if (mib <= 0) return;
+    uint64_t t0 = plat_now_ns(), got = plat_code_huge(code, (uint64_t)(mib * 1048576));
+    rt_log("gamelib: build %d: %.0f MiB of code on 2 MiB pages (%.0f asked), %.0f ms", build - 1, got / 1048576.0, mib,
+           (plat_now_ns() - t0) / 1e6);
+}
+
+static const RtGame *load_library_at(const char *path, const char **why) {
     *why = "the game files are not set up";
-    snprintf(path, sizeof path, "%s/%s", cfg_game_dir(), RT_GAME_LIB);
     if (!plat_file_exists(path)) return NULL;
     void *lib = plat_lib_open(path);
     const RtGame *(*entry)(void) = lib ? (const RtGame *(*)(void))plat_lib_sym(lib, RT_GAME_ENTRY) : NULL;
@@ -37,12 +67,94 @@ static const RtGame *load_library(const char **why) {
     if (imports) *imports() = (RtImports)RT_IMPORTS_INIT;
 #endif
     if (*why) return NULL;
+    note_profile(lib);
+    huge_pages(g);
     // Read ahead, or each page of the 270 MB library comes from the disk the first time it is run, behind what a load
     // reads: with nothing cached, game threads stood still for 100-500 ms at a time, five times a run. GTX 1050 Ti PC,
     // SATA SSD, alternated: worst frame of the race load 702, 819 and 362 ms without it, 205 and 231 with it (25/12/2026).
     plat_lib_read_ahead((const void *)(uintptr_t)entry);
-    plat_lib_read_ahead((const void *)(uintptr_t)load_library);
+    plat_lib_read_ahead((const void *)(uintptr_t)load_library_at);
     return g;
+}
+
+static const RtGame *load_library(const char **why) {
+    char path[PLAT_PATH_MAX * 2];
+    snprintf(path, sizeof path, "%s/%s", cfg_game_dir(), RT_GAME_LIB);
+    return load_library_at(path, why);
+}
+
+// MKW_GAMELIB_B=FILE[:FILE...]: other builds of the same generated C beside the game's library, to compare them in one
+// race: with MKW_AB=<s> the indirect calls of the B blocks go to it (rt_dispatch_side), without MKW_AB all of them. With
+// several files the blocks go through them and back: A 1 2 2 1 A | A 1 2 ... (frames.c writes each frame's as `lib`).
+// Two builds in two runs differ by the runs' own 2 fps. The lifted code keeps its whole state in the guest's memory and
+// its Cpu, so a thread may leave one build at any indirect call and go on in another. A direct call stays in the build it
+// is in: a thread changes sides at its next indirect one, a few microseconds into a block. Fatal when the builds do not
+// have the same functions (dispatch.c check_other) or the same patch sets.
+static const RtGame *others[GAMELIB_MAX_B];
+static int nothers = -1, side_now;
+
+static const RtGame *load_other(const char *path) {
+    const char *why;
+    const RtGame *a = rt_game(), *b = load_library_at(path, &why);
+    if (!b) rt_fatal("MKW_GAMELIB_B: %s: %s", path, why);
+    if (b == a || b->nmodules != a->nmodules || b->npatch_sets != a->npatch_sets || b->version != a->version)
+        rt_fatal("MKW_GAMELIB_B: %s: another game's code, or the same file", path);
+    for (int i = 0; i < a->npatch_sets; i++)
+        if (strcmp(a->patch_sets[i].name, b->patch_sets[i].name)) rt_fatal("MKW_GAMELIB_B: %s: other patch sets", path);
+    return b;
+}
+
+int rt_gamelib_others(void) {
+    if (nothers >= 0) return nothers;
+    nothers = 0;
+    const char *p = cfg_get("MKW_GAMELIB_B");
+    while (p && *p) {
+        char path[PLAT_PATH_MAX];
+        size_t n = strcspn(p, ":");
+        if (n >= sizeof path || nothers == GAMELIB_MAX_B) rt_fatal("MKW_GAMELIB_B: up to %d files", GAMELIB_MAX_B);
+        memcpy(path, p, n);
+        path[n] = 0;
+        others[nothers++] = load_other(path);
+        rt_log("gamelib: build %d: %s", nothers, path);
+        p += n + (p[n] == ':');
+    }
+    return nothers;
+}
+
+static int modules_of(const RtGame *g, RtModule *out, int max) {
+    int n = 0;
+    for (; n < g->nmodules && n < max; n++) {
+        const RtGameModule *m = &g->modules[n];
+        out[n] = (RtModule){m->name, m->base, m->size, m->addrs, m->fns, *m->count};
+    }
+    return n;
+}
+
+int rt_linked_modules_b(int k, RtModule *out, int max) { return modules_of(others[k], out, max); }
+
+int rt_gamelib_side(void) { return nothers > 0 ? side_now : -1; }
+
+// Every present: the others' switches follow A's (patches.c writes those of rt_game() only), then the block's side.
+void rt_gamelib_frame(void) {
+    if (nothers <= 0) return;
+    static int64_t period = -1;   // us of the A/B clock; 0 without MKW_AB
+    if (period < 0) {
+        const char *ab = cfg_get("MKW_AB");
+        period = ab && *ab ? (int64_t)(atof(ab) * 1e6) : 0;
+    }
+    for (int k = 0; k < nothers; k++) {
+        for (int i = 0; i < RT_MAX_PATCH_SETS; i++)
+            __atomic_store_n(&others[k]->patch_on[i], __atomic_load_n(&game->patch_on[i], __ATOMIC_RELAXED),
+                             __ATOMIC_RELAXED);
+        *others[k]->fnprof = *game->fnprof;
+    }
+    int side = period ? rt_ab() : 1;
+    if (period && nothers > 1) {
+        int64_t w = frame_ab_clock_us();
+        int k = w < 0 ? 0 : (int)(w / period % (2 * (nothers + 1)));
+        side = k <= nothers ? k : 2 * nothers + 1 - k;
+    }
+    rt_dispatch_side(side_now = side);
 }
 
 static const RtGame *found;
@@ -96,15 +208,7 @@ int rt_game_code_mods(void) {
 
 void rt_fnprof_set(int on) { *rt_game()->fnprof = on; }
 
-int rt_linked_modules(RtModule *out, int max) {
-    const RtGame *g = rt_game();
-    int n = 0;
-    for (; n < g->nmodules && n < max; n++) {
-        const RtGameModule *m = &g->modules[n];
-        out[n] = (RtModule){m->name, m->base, m->size, m->addrs, m->fns, *m->count};
-    }
-    return n;
-}
+int rt_linked_modules(RtModule *out, int max) { return modules_of(rt_game(), out, max); }
 
 int rt_game_version(void) { return rt_game()->version; }
 

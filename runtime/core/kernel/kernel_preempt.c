@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "gamelib_b.h"
 #include "kernel_int.h"
 #include "platform/platform.h"
 
@@ -34,8 +35,34 @@ int g_ap = -1, g_ap_int;   // g_ap_int: interrupt owners (MKW_ASYNC_PREEMPT=2: i
 static int g_ap_log;              // redirects logged so far (AP_LOG_N)
 #define AP_LOG_N 40
 uintptr_t g_gen_lo, g_gen_hi;   // host code of the lifted modules: first and last function start
+static uintptr_t other_lo[GAMELIB_MAX_B], other_hi[GAMELIB_MAX_B];   // and of their other builds (MKW_GAMELIB_B)
+static int nother;
+
+static int in_gen(uintptr_t rip) {
+    if (rip >= g_gen_lo && rip <= g_gen_hi) return 1;
+    for (int i = 0; i < nother; i++)
+        if (rip >= other_lo[i] && rip <= other_hi[i]) return 1;
+    return 0;
+}
 uint64_t g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok;
 void kern_ap_stub(void);
+
+// The host code of n lifted modules, first and last function start; 0 when it holds the runtime's own.
+static int gen_range(const RtModule *m, int n, uintptr_t *from, uintptr_t *to) {
+    uintptr_t lo = UINTPTR_MAX, hi = 0;
+    for (int i = 0; i < n; i++)
+        for (uint64_t k = 0; k < m[i].count; k++) {
+            uintptr_t f = (uintptr_t)m[i].fns[k];
+            if (f < lo) lo = f;
+            if (f > hi) hi = f;
+        }
+    const uintptr_t host[] = {(uintptr_t)kern_ap_stub, (uintptr_t)kern_checkpoint, (uintptr_t)rt_svc,
+                              (uintptr_t)rt_dispatch, (uintptr_t)rt_call};
+    int bad = !n || lo >= hi;
+    for (unsigned i = 0; i < sizeof host / sizeof *host; i++) bad |= host[i] >= lo && host[i] <= hi;
+    *from = lo, *to = hi;
+    return !bad;
+}
 
 void ap_init(void) {
     if (g_ap >= 0) return;
@@ -44,19 +71,11 @@ void ap_init(void) {
     g_ap_int = g_ap && strcmp(e, "2") != 0;
     if (g_ap) {
         RtModule m[16];
-        int n = rt_linked_modules(m, 16);
-        uintptr_t lo = UINTPTR_MAX, hi = 0;
-        for (int i = 0; i < n; i++)
-            for (uint64_t k = 0; k < m[i].count; k++) {
-                uintptr_t f = (uintptr_t)m[i].fns[k];
-                if (f < lo) lo = f;
-                if (f > hi) hi = f;
-            }
-        const uintptr_t host[] = {(uintptr_t)kern_ap_stub, (uintptr_t)kern_checkpoint, (uintptr_t)rt_svc,
-                                  (uintptr_t)rt_dispatch, (uintptr_t)rt_call};
-        int bad = !n || lo >= hi;
-        for (unsigned i = 0; i < sizeof host / sizeof *host; i++) bad |= host[i] >= lo && host[i] <= hi;
-        if (bad) {
+        uintptr_t lo, hi;
+        int n = rt_linked_modules(m, 16), ok = gen_range(m, n, &lo, &hi);
+        for (nother = 0; ok && nother < rt_gamelib_others(); nother++)
+            ok = gen_range(m, rt_linked_modules_b(nother, m, 16), &other_lo[nother], &other_hi[nother]);
+        if (!ok) {
             rt_log("kernel: asynchronous preemption off: the lifted code range %#llx-%#llx holds host code",
                    (unsigned long long)lo, (unsigned long long)hi);
             g_ap = 0;
@@ -395,7 +414,7 @@ int ap_try(RtThread *w) {
     }
     int r = AP_RETRY;
     uint64_t to = 0;
-    if (rip < g_gen_lo || rip > g_gen_hi)
+    if (!in_gen(rip))
         g_ap_pc++;
     else if (__atomic_load_n(&o->host_depth, __ATOMIC_RELAXED) > 0)
         g_ap_host++;

@@ -502,6 +502,8 @@ static const CfgRow rows[] = {
     K("FSR_FG_FLAT_DEPTH"),
     K("FS_SOLID"),
     K("FX_WIDE_LR"),
+    K("GAMELIB_B"),
+    K("GAMELIB_HUGE"),
     K("GEN_WATCH"),
     K("GLYPH_DUMP"),
     K("GPL_DRAW_BUILD"),
