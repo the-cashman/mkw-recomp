@@ -95,6 +95,7 @@ static uint64_t gdone;            // newest value whose game side effects ran (>
 static struct { uint64_t fence, part, at; } cuts[CUTS];   // the part value the cut of fence waits for; when it was issued
 // MKW_WAKE_AHEAD (default 0; "ab"): the game's thread waiting for a value wakes when the GPU has reached it, not when its
 // side effects have run after that, and spins for those (up to NEAR_NS): its own wake-up then costs the frame nothing.
+// Off: no gain (frame +0.04 ms +-0.66; A/B in blocks of 2 s, 60 s of a 24-kart Grand Prix at 240 fps asked, 30/12/2026, chain-u1).
 #define NEAR_NS 2000000ull
 static uint64_t gnear;            // newest value whose game side effects run now, or ran
 static int wake_ahead;
@@ -340,7 +341,7 @@ static int part_wait_ns(uint64_t value, uint64_t timeout_ns);
 
 // The completion thread's wait for a cut's part, issued at `at`. MKW_GPU_POLL (default 0; "ab"): asleep until a little
 // before the time the last cuts took, then the semaphore is polled (up to POLL_NS more): a thread the GPU's interrupt
-// has to wake runs some 50-100 us after the work ended.
+// has to wake runs some 50-100 us after the work ended. Off: no gain (frame -0.07 ms +-0.38, chain-u1 as above).
 #define POLL_NS 1000000ull
 static int gpu_poll;
 static int cut_wait_ns(uint64_t part, uint64_t at, uint64_t timeout_ns) {
