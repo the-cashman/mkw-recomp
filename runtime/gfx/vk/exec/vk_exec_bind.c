@@ -443,14 +443,17 @@ static VkDescriptorBufferInfo ssbo_info(VkExec *ex, int st, const GfxShaderRes *
 // (tex then slots; the chunks of MKW_REPLAY_PAR bind on several threads, and the lock around every draw's textures
 // made them wait on it). MKW_TEX_MEMO=0 turns it off; =check computes every hit again and stops on a difference.
 #define TD_N 8192
-typedef struct {
-    uint64_t h, tok;
+typedef struct {   // one cache line (72 bytes lay across two); h 0: empty or not kept. The layout is made at every hit
+    _Alignas(64) uint64_t h;
+    uint64_t tok;
     uint32_t gen, epoch, sgen;
     uint16_t type;
-    uint8_t separate, scene, valid;
+    uint8_t separate, scene;
     VkImage image;
-    VkDescriptorImageInfo out;
+    VkSampler sampler;
+    VkImageView view;
 } TexMemo;
+_Static_assert(sizeof(TexMemo) == 64, "a texture memo entry is one cache line");
 static _Thread_local TexMemo *TD;   // TD_N per recording thread (vk_exec_draw_thread)
 
 _Thread_local uint64_t td_stat[7];
@@ -505,7 +508,7 @@ static VkImage tex_info_any(VkExec *ex, const GfxShaderRes *r, uint64_t h, int s
     uint32_t gen = vk_texture_slots_gen(), ep = vk_texture_epoch(), sg = vk_sampler_gen();   // before any lookup
     int scene = vk_tmp_scene_draw();   // the sampler's mip bias
     typeof(TD[0]) *m = &TD[((h ^ (uint64_t)scene << 40) * 0x9E3779B97F4A7C15ull ^ (uint64_t)r->type << 7 ^ (uint64_t)separate) >> 51];
-    if (m->valid && m->h == h && m->type == r->type && m->separate == separate && m->scene == scene && m->sgen == sg &&
+    if (m->h == h && m->type == r->type && m->separate == separate && m->scene == scene && m->sgen == sg &&
         slot_still(&m->gen, m->tok, h, gen) && !vk_tmp_memo_skip(m->image)) {
         td_stat[0]++;
         if (m->epoch != ep) {   // the slot's first binding in this submission: only its storage check is due
@@ -520,7 +523,7 @@ static VkImage tex_info_any(VkExec *ex, const GfxShaderRes *r, uint64_t h, int s
             m->epoch = ep;
             td_stat[1]++;
         }
-        *out = m->out;
+        out->sampler = m->sampler, out->imageView = m->view;
         vk_tmp_hl_seen(m->image);
         vk_exec_dc_read(m->image);
         if (ru_cap) ru_note_tex(h, m->image, 0);
@@ -545,8 +548,9 @@ static VkImage tex_info_any(VkExec *ex, const GfxShaderRes *r, uint64_t h, int s
     vk_exec_dc_read(image);
     if (ru_cap) ru_note_tex(h, image, 0);
     if (pd_on) td_stat[4] += plat_cycles() - t0;
-    *m = (typeof(*m)){.h = h, .tok = tok, .gen = gen, .epoch = ep, .sgen = sg, .type = r->type,
-                      .separate = (uint8_t)separate, .scene = (uint8_t)scene, .valid = !vk_tmp_memo_skip(image), .image = image, .out = *out};
+    *m = (typeof(*m)){.h = vk_tmp_memo_skip(image) ? 0 : h, .tok = tok, .gen = gen, .epoch = ep, .sgen = sg, .type = r->type,
+                      .separate = (uint8_t)separate, .scene = (uint8_t)scene, .image = image, .sampler = out->sampler,
+                      .view = out->imageView};
     return image;
 }
 
@@ -1344,8 +1348,9 @@ struct BindTls {
 
 // This thread's descriptor state (vk_exec_draw_thread).
 void vk_exec_bind_thread(void) {
-    struct BindTls *t = calloc(1, sizeof *t);
+    struct BindTls *t = plat_aligned_alloc(sizeof *t, 64);   // (TexMemo: a cache line each)
     if (!t) rt_fatal("vk: out of memory (replay thread state)");
+    memset(t, 0, sizeof *t);
     t->rs.on = -1;
     dtl_ds = &t->ds, dtl_rs = &t->rs, dtl_upd = &t->upd, dtl_bra = &t->bra, TD = t->td;
 }
