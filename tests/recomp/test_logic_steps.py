@@ -15,7 +15,7 @@
 - the per-step constants (lerp, decay, scale) load a patch page slot from 0x40, one per rule and value;
 - a counter whose 0 runs an entry leaves 0 on the first step (tick0); its `== n`, the list it picks and the flag it
   inverts act once per count, not on each step that sees it (hold, gate, toggle);
-- the lines of 1.9.0 for the ring of ground normals and for three entries on 0 are run word by word: a push always finds
+- the lines of 1.9.0 for the ring of ground normals and for four entries on 0 are run word by word: a push always finds
   room, an entry runs on one image;
 - the kart's springs (a drift's angle, its body's lean) follow the curve of 60 Hz at every rate;
 - of 1.9.0's rows, an `== 1` read after its counter's add goes with a plain tick, and what a hand line completes is
@@ -322,27 +322,34 @@ def test_190_holds_on_1_say_they_read_a_tick0_before_its_add() -> None:
                 assert "read before the add" in note, site
 
 
-def test_a_sixtieth_times_the_images_steps_stays_as_it_is() -> None:
-    """float(interval) loads the image's length in 60 Hz frames, so a 1/60 it is multiplied by must not load 1/N too."""
-    steps = [int(r[0][5:], 16) for r in rows_190("logic-steps-190.tsv") if r[3] == "STEP"]
-    for site, form, _ in rows_190("logic-interval-190.tsv"):
-        if "scvtf" in form or "loadf" in form:
-            assert not [hex(s) for s in steps if abs(s - int(site[5:], 16)) < 0x400], site
+FLOW_FACTORS = [("55294c", "5529b8"), ("da1dc", "da1e4")]
 
 
-@pytest.mark.parametrize("rate", [40, 60, 90, 120, 144, 240])
-@pytest.mark.parametrize(("interval", "sixtieth"), [("55294c", "5529b8"), ("da1dc", "da1e4")])
+@pytest.mark.parametrize(("interval", "sixtieth"), FLOW_FACTORS)
+def test_a_sixtieth_times_the_images_steps_stays_as_it_is(interval: str, sixtieth: str) -> None:
+    """Only the two factors of the same product matter. A nearby step can belong to another calculation."""
+    intervals = {r[0]: r[1] for r in rows_190("logic-interval-190.tsv")}
+    steps = {r[0]: r[1:4] for r in rows_190("logic-steps-190.tsv")}
+    assert intervals[f"main+0x{interval}"] == "scvtf"
+    assert steps[f"main+0x{sixtieth}"] == ["1/60", "load", "KEEP"]
+
+
+@pytest.mark.parametrize("rate", [40, 60, 90, 120, 144, 240, 480])
+@pytest.mark.parametrize(("interval", "sixtieth"), FLOW_FACTORS)
 def test_water_flows_and_grass_drifts_as_far_in_a_second_at_any_rate(interval: str, sixtieth: str, rate: int) -> None:
     """The flow of the water (main+0x5528f0) and the drift of the grass (main+0xda130) go by speed * steps * 1/60 an
     image. With both factors taken from the image they ran at 60 / N of their speed, half of it at 120 Hz."""
     text = (ROOT / "recomp" / "patches-mkw-190.txt").read_text(encoding="utf-8")
-    page = {0: 1 / max(rate, 60), 24: 60 / rate}  # LogicData.step (of a long image's 1/60 s steps) and frames60f
-
-    def loads(site: str, game: float) -> float:
-        found = re.search(rf"^site logichz main {site} [0-9a-f]{{8}} @page:x\d+ ([0-9a-f]{{8}})", text, re.M)
-        return page[(int(found[1], 16) >> 10 & 0xFFF) * 4] if found else game
-
-    assert rate * loads(interval, 1.0) * loads(sixtieth, 1 / 60) == pytest.approx(1.0)
+    assert f"site logichz main {sixtieth} " not in text
+    found = re.search(rf"^site logichz main {interval} (\w+) @page:x(\d+) (\w+) +#", text, re.M)
+    assert found, interval
+    original, base, load = int(found[1], 16), int(found[2]), int(found[3], 16)
+    assert load == logic_steps.ldr_imm(True, original & 31, base, logic_steps.FRAMES60F)
+    field = (load >> 10 & 0xFFF) * 4
+    # Below 60 the console alternates one and two whole steps at 40 images a second.
+    frames = [1, 2] * 20 if rate == 40 else [60 / rate] * rate
+    page = {0: [1 / max(rate, 60)] * rate, 24: frames}  # LogicData.step and LogicData.frames60f
+    assert sum(n * (1 / 60) for n in page[field]) == pytest.approx(1.0)
 
 
 def test_190_lines_that_complete_each_other_are_all_there() -> None:
@@ -503,10 +510,10 @@ def test_a_new_ground_normal_always_finds_room_in_the_ring(count: int) -> None:
 
 
 @pytest.mark.parametrize("hz", [60, 120, 144, 240])
-@pytest.mark.parametrize("site", ["20ef4cc", "a50c4", "64b080"])
+@pytest.mark.parametrize("site", ["20ef4cc", "a50c4", "64b080", "5bc148"])
 def test_the_first_step_of_a_state_runs_on_one_image(site: str, hz: int) -> None:
-    """Three counters whose 0 runs an entry: the kart's first-frame work, the coins a hit takes, a boost's start (its
-    sound). Left at 0 by an image without a 60 Hz frame, the entry ran on two images."""
+    """Zero runs a kart's first-frame work, takes coins on a hit, starts a boost sound or handles an item landing.
+    Leaving the counter at 0 on an image without a 60 Hz frame repeats the entry."""
     for phase in range(hz // 12):
         n, entries, owed = 0, 0, phase * 60 % hz
         for _ in range(hz // 6):

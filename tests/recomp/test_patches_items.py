@@ -4,7 +4,7 @@ and the physics world: at 60, 120, 144 and 240 fps and at a free rate an item co
 - without them the same model goes N / 60 times as far, as the game did;
 - a shell's update runs once per 60 Hz frame (main+0x5bb5c0 takes its place on the other images), any other item's on
   each image; a fireball's move and a bob-omb's walk likewise, through main+0x1116540 (br x4);
-- the body's speed is the same in each image, also for the items that keep a position of their own;
+- a green shell and a fireball keep their own positions and travel the right distance over both steps of a 58 Hz image
 - a boomerang and Kamek's magic do nothing in their phase on an image between two 60 Hz frames;
 - the pushes of gravity on a free body are for the image's step.
 
@@ -136,10 +136,15 @@ def images(rate: float | None) -> Iterator[tuple[float, int, float]]:
         yield n, frames, part
 
 
-def page(c: Cpu, n: float, frames: int, part: float) -> None:
+def page(c: Cpu, n: float, frames: int, part: float, substeps: int = 1) -> None:
     c.put(PAGE, 1 / n, n)
     c.m[PAGE + 0x14] = frames
-    c.put(PAGE + 0x30, frames + part)
+    clock = min(part, 1 - 1 / 64)
+    # Both steps read the same page. For two steps the first target's influence on the final position is q
+    # times the second's, and the first would want an extra q of lead (patches.c, item_bias).
+    q = 1 - 60 / n
+    bias = part - clock + (q * q / (1 + q) if substeps == 2 else 0)
+    c.put(PAGE + 0x30, frames + clock, bias)
     c.put(PAGE + 0xA3C, 60 / n)
 
 
@@ -175,37 +180,41 @@ def throw(kind: tuple, update: int, rate: float | None, seconds: float, patched:
     c.put(ITEM + 0xF0, 0, -1, 0)
     c.put(W, 0, 0, 0)
     body, mine, v, t, updates, speeds = 0.0, 0.0, 0.0, 0.0, 0, []
-    for n, frames, part in images(rate):
+    for hz, ticks, part in images(rate):
         if t >= seconds:
             return body, t, updates, speeds
-        page(c, n, frames, part)
-        steps = c.m[ITEM + 0x6C]
-        if not patched:
-            run = True
-        elif update == FIREBALL:
-            run = called(c, 0x5C13F8, FIREBALL)
-        else:
-            run = due(c, update)
-        if run:
-            updates += 1
-            mine = (body if not own or steps <= 1 else mine) + 1.0  # speed / 60, no time in it
-            c.put(NEXT, *[0.0] * 11, mine)
-            if patched and own and steps:
-                assert c.run(ahead, {3: NEXT, 19: ITEM}) == 0x48D560
-            c.put(V, 0, 0, (c.f(NEXT + 0x2C) - body) * n)  # main+0x48d560: the world's 1 / dt
-            if patched:
-                assert c.run(velocity, {1: V, 2: W}) == 0x48CE10
-            v = c.f(V + 8)
-        body += v / n  # the world's step
-        t += 1 / n
-        speeds.append(v)
-        c.m[ITEM + 0x6C] += 1 if not patched else frames or steps == 0  # the tick0 at 0x4d8d58
+        substeps = max(ticks, 1)
+        n, frames = hz * substeps, int(ticks > 0)
+        page(c, n, frames, part, substeps)
+        start = body
+        for _ in range(substeps):
+            steps = c.m[ITEM + 0x6C]
+            if not patched:
+                run = True
+            elif update == FIREBALL:
+                run = called(c, 0x5C13F8, FIREBALL)
+            else:
+                run = due(c, update)
+            if run:
+                updates += 1
+                mine = (body if not own or steps <= 1 else mine) + 1.0  # speed / 60, no time in it
+                c.put(NEXT, *[0.0] * 11, mine)
+                if patched and own and steps:
+                    assert c.run(ahead, {3: NEXT, 19: ITEM}) == 0x48D560
+                c.put(V, 0, 0, (c.f(NEXT + 0x2C) - body) * n)  # main+0x48d560: the world's 1 / dt
+                if patched:
+                    assert c.run(velocity, {1: V, 2: W}) == 0x48CE10
+                v = c.f(V + 8)
+            body += v / n  # the world's step
+            c.m[ITEM + 0x6C] += 1 if not patched else frames or steps == 0  # the tick0 at 0x4d8d58
+        t += 1 / hz
+        speeds.append((body - start) * hz)
 
 
 ITEMS = [(SHELL, RED), (SHELL, COIN), (SHELL, BLUE), (OWN, GREEN), (FIRE, FIREBALL)]
 
 
-@pytest.mark.parametrize("rate", [60, 120, 144, 240, None])
+@pytest.mark.parametrize("rate", [58, 59.5, 60, 120, 144, 240, None])
 @pytest.mark.parametrize(("kind", "update"), ITEMS)
 def test_an_item_covers_the_same_distance_at_any_rate(kind: tuple, update: int, rate: float | None) -> None:
     far, t, updates, speeds = throw(kind, update, rate, 5.0)

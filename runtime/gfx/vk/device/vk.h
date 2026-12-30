@@ -803,7 +803,7 @@ void vk_texture_storage_census_log(void);   // how many images were ever bound a
 uint64_t vk_texture_last_write(const tex_t *t);    // timeline value of the newest submission recorded to write it; 0: none
 size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint64_t row, uint64_t img);   // bytes ReadTexels spans; 0 for a bad region
 int vk_texture_small_dirty(void);                   // a small or pitch mirrored target holds GPU texels its storage lacks
-int vk_texture_wb_prerecord(VkCommandBuffer cb, uint64_t fence, int cut);   // MKW_TEX_WB_PRE: their copies, at a submission's end or cut
+int vk_texture_wb_prerecord(VkCommandBuffer cb, uint64_t fence, int *cut_ok);   // NULL at the end, else clear if a copy is missing
 uint64_t vk_texture_small_fence(uint64_t fence);   // the newest work up to fence such a target waits for, 0 none
 void vk_texture_write_back_small(uint64_t fence);   // writes those rendered by work up to fence back to storage
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written);   // vk_dump
@@ -867,8 +867,8 @@ uint64_t vk_sync_game_done(void);
 uint64_t vk_sync_game_submit(const uint64_t *handles, int n);   // vk_sync_submit for a submission of the game
 VkCommandBuffer vk_sync_cut(void);         // vk_sync_split whose part ends what the game waits for
 void vk_sync_cut_cancel(void);             // the submission being recorded: it does not, after all
-uint64_t vk_sync_cut_rest_ns(void);        // in a side effect run at a cut: how long the GPU's rest took the last time
-extern int vk_exec_tail;                   // replay thread: recording what comes after the cut
+uint64_t vk_sync_cut_rest_ns(void);        // estimated host nanoseconds left at a cut callback, zero otherwise
+extern _Thread_local int vk_exec_tail;     // replay thread: recording what comes after the cut
 uint64_t vk_sync_fence_queued(void);       // newest value with a part on the GPU queue
 uint64_t vk_mem_wb_need_take(uint64_t fence, int last);   // MKW_WB_ORDER: the earlier value whose write-back the part
                                                          // waits for; last: the merges of the submission's mirrors too

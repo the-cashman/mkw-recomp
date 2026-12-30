@@ -64,13 +64,15 @@ static uint64_t cmark;
 
 // MKW_FENCE_CUT without MKW_FENCE_EARLY: the game only runs beside what comes after a submission's cut (vk_exec_tail), so
 // only those reads are noted, on the replay thread; everything before it is done when the game goes on.
-static int tail_only;
+static int cut_guard, tail_only;
 
 int race_level(void) {
     if (race_on < 0) {
         const char *e = cfg_get("MKW_SHADOW_RACE"), *fe = cfg_get("MKW_FENCE_EARLY"), *g = cfg_get("MKW_FENCE_EARLY_GUARD");
+        // FENCE_EARLY_GUARD selects a policy for FENCE_EARLY. Its coarse wait does not cover a cut.
+        cut_guard = rt_knob("FENCE_CUT", "0") != 0;
         race_on = e && !strcmp(e, "frame") ? 3 : e && *e && strcmp(e, "0") ? 1
-                  : ((fe && *fe && strcmp(fe, "0")) || rt_knob("FENCE_CUT", "0")) && (!g || atoi(g) == 2) ? 2 : 0;
+                  : cut_guard || (fe && *fe && strcmp(fe, "0") && (!g || atoi(g) == 2)) ? 2 : 0;
         tail_only = race_on == 2 && !(fe && *fe && strcmp(fe, "0"));
         if (race_on == 3) rt_log("mem: shadow copies over ranges the frames before read are counted (MKW_SHADOW_RACE=frame)");
         if (race_on == 1) rt_log("mem: shadow copies over ranges a running submission reads are logged (MKW_SHADOW_RACE)");
@@ -87,7 +89,8 @@ void race_wait(uint64_t fence) {
     VkCtx *c = vk_ctx();
     VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
                               .pSemaphores = &c->timeline, .pValues = &fence};
-    vkWaitSemaphores(c->device, &wi, 2000000000ull);
+    VkResult rc = vkWaitSemaphores(c->device, &wi, UINT64_MAX);
+    if (rc != VK_SUCCESS) rt_fatal("vk: shadow wait for fence %llu failed (%d)", (unsigned long long)fence, (int)rc);
     r_waits++, r_wait_ns += kern_now_ns() - t0;
 }
 
@@ -180,7 +183,9 @@ static void frame_check(const PoolRec *r, uint64_t a, uint64_t b, uint64_t sync,
 
 // shadow_lock held, before [a, b) of r is copied in from guest memory for the submission with fence sync; or, old not
 // NULL, after a merge by bytes changed it (vk_mem_merge.c): old holds the shadow's bytes from before.
-uint64_t race_check(const PoolRec *r, uint64_t a, uint64_t b, uint64_t sync, const uint8_t *old) {
+// A merge or a captured copy (whole) need not write the bytes now in guest memory. Wait before they touch the shadow.
+// Also guard every overlapping write with a cut, even if a first look at the guest bytes happens to match.
+uint64_t race_check(const PoolRec *r, uint64_t a, uint64_t b, uint64_t sync, const uint8_t *old, int whole) {
     uint64_t done = vk_sync_fence_done(), wait = 0;
     plat_mutex_lock(&race_lock);
     if (race_on == 3) {
@@ -200,8 +205,8 @@ uint64_t race_check(const PoolRec *r, uint64_t a, uint64_t b, uint64_t sync, con
         if (race_on == 2 && n->fence <= wait) continue;
         uint64_t lo = n->lo > a ? n->lo : a, hi = n->hi < b ? n->hi : b, len = hi - lo;
         const uint8_t *s = r->smap + (lo - r->import_lo);
-        if (race_on == 2 && old) {
-            if (memcmp(old + (lo - a), s, len)) r_hits++, wait = n->fence, r_last_lo = n->lo, r_last_hi = n->hi;
+        if (race_on == 2 && (whole || cut_guard)) {
+            r_hits++, wait = n->fence, r_last_lo = n->lo, r_last_hi = n->hi;
             continue;
         }
         if (len > ctmp && !(tmp = realloc(tmp, ctmp = len))) rt_fatal("vk: out of memory (MKW_SHADOW_RACE)");

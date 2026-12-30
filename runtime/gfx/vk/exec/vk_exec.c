@@ -45,13 +45,15 @@
 // Task/mesh draws (VK_EXT_mesh_shader): drawn by default since mesh1 (01/11/2026: 40 s of race without a hang; with
 // them the grid's racers show and the cars stop flickering, live23/24). MKW_MESH=0 counts them without drawing.
 static int mesh_on(void) {
-    static int on = -1;
+    static _Thread_local int on = -1;
     if (on < 0) on = (vk_ctx()->has_mesh || vk_mesh_cs_on()) && !(cfg_get("MKW_MESH") && !atoi(cfg_get("MKW_MESH")));
     return on;
 }
 
 int vk_exec_mesh_run(VkExec *ex, const op_hdr *h, uint64_t left, const op_hdr **next) {
-    return h->op == OP_DRAW_MESH && mesh_on() && vk_mesh_cs_on() ? vk_exec_mesh_batch(ex, h, left, next) : 0;
+    // Individual ops own the timing marks. The chunk walker also checks the draw limit of each secondary.
+    if (h->op != OP_DRAW_MESH || (rt_trace & RT_TRACE_DRAW) || pt_on > 0 || vk_exec_sec_wanted()) return 0;
+    return mesh_on() && vk_mesh_cs_on() ? vk_exec_mesh_batch(ex, h, left, next) : 0;
 }
 
 // MKW_DRAW_SKIP_CEIL=1|ab (measurement, image wrong on purpose): MKW_DRAW_SKIP_PCT (72) % of the OP_DRAW/OP_DRAW_IDX,
@@ -549,7 +551,7 @@ static int split_need(void) { return part_first && split_n > 0 ? split_n_first :
 // After the cut the recording only expects uniform updates, whose bytes are in the command (op_update_ub), timestamp
 // reports and events, written at the cut; anything else the game may read (a storage buffer or a copy into its memory,
 // a samples-passed report, a small target) calls it off, and the fence ends with the whole submission, as without it.
-int vk_exec_tail;
+_Thread_local int vk_exec_tail;
 
 static void part_reset(VkExec *ex) {
     part_start = ex->recorded, part_first = 0, split_draws = 0;
@@ -562,13 +564,20 @@ void vk_exec_fence_cut(VkExec *ex) {
     static int on = -1;
     if (on < 0) {
         on = rt_knob("FENCE_CUT", "0");
+        const char *race = cfg_get("MKW_SHADOW_RACE");
+        if (on && race && *race && strcmp(race, "0")) {
+            rt_log("vk: MKW_SHADOW_RACE logs shadow overlaps without waiting for them, so fences stay whole (MKW_FENCE_CUT)");
+            on = 0;
+        }
         if (on) rt_log("vk: the game's fences end before the temporal upscaler's work%s (MKW_FENCE_CUT)", on == 2 ? " in the B blocks" : "");
     }
     if (!RT_KNOB_ON(on) || !gfx_replay_async() || vk_exec_oq_busy() || vk_sim_on() || vk_dump_armed || pt_on > 0) return;
     if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
     vk_exec_pass_end(ex);
     vk_exec_barrier(ex);
-    ex->recorded += vk_texture_wb_prerecord(ex->cb, ex->fence, 1);   // MKW_TEX_WB_PRE: the game reads those at its fence
+    int cut_ok = 1;
+    ex->recorded += vk_texture_wb_prerecord(ex->cb, ex->fence, &cut_ok);   // the game reads those at its fence
+    if (!cut_ok) return;   // some copies need the ordinary read at the full fence
     ex->recorded += vk_mem_mirror_end(ex->cb, ex->fence);
     vk_exec_written_cut(ex);
     ex->cb = vk_sync_cut();
@@ -1083,9 +1092,10 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     if (ex->recorded) vk_exec_barrier(ex);   // later submissions see this one's writes
     if (pt_on > 0 && n) vk_pt_label("write-back"), vk_pt_mark(ex->cb, 0), ex->recorded++;
     if (sd_t0) sd_e = kern_now_ns();
-    if (n) ex->recorded += vk_texture_wb_prerecord(ex->cb, fence, 0);   // what the CPU reads of its renders at the fence
+    if (n) ex->recorded += vk_texture_wb_prerecord(ex->cb, fence, NULL);   // what the CPU reads of its renders at the fence
     if (n) ex->recorded += vk_mem_mirror_end(ex->cb, fence), vk_usnap_end(fence);   // VRAM mirror bytes the GPU wrote go back to guest memory
     if (pt_on > 0 && n) vk_pt_submit_end(ex->cb, fence);
+    vk_exec_tail = 0;
     if (sd_t0) sd_e = kern_now_ns() - sd_e;
     if (n && rec_diff_on > 0) rec_diff_end();
     vk_mem_count_flush();   // MKW_COUNT_LOCAL: what this thread counted of the submission

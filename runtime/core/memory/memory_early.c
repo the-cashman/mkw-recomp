@@ -369,16 +369,16 @@ static uint64_t access_waits(uint64_t a, uint64_t fence, uint64_t done, uint64_t
             if (known && !hit && range_on()) return 0;
         }
     }
-    static int dry = -1;   // 1 skip (2 in the B blocks), 3 ("diff") wait and log what the wait changed
+    static int dry = -1;   // 1 skip, "diff" wait and log what the wait changed
     if (dry < 0) {
         const char *e = cfg_get("MKW_EARLY_READ_DRY");
-        dry = e && !strcmp(e, "diff") ? 3 : rt_knob("EARLY_READ_DRY", "0");
+        dry = e && !strcmp(e, "diff") ? RT_KNOB_SPECIAL : rt_knob("EARLY_READ_DRY", "0");
     }
-    if (w && dry < 3 && RT_KNOB_ON(dry)) {
+    if (w && dry != RT_KNOB_SPECIAL && RT_KNOB_ON(dry)) {
         mem_early_ev_note(0, a, w, done, at);
         return 0;
     }
-    wq.page = p, wq.pc = at, wq.done = done, wq.last = last, wq.frame = mem_early_frame, wq.addr = a, wq.diff = dry == 3;
+    wq.page = p, wq.pc = at, wq.done = done, wq.last = last, wq.frame = mem_early_frame, wq.addr = a, wq.diff = dry == RT_KNOB_SPECIAL;
     return w;
 }
 

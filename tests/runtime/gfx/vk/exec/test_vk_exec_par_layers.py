@@ -160,7 +160,7 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
     cuts = {
         "dc.inc": srccut.between(INTERNAL, "typedef struct {   // MKW_DEPTH_CLEAR_ALL", "// Summed over the recording threads")
         + srccut.function(INTERNAL, "static inline int dc_seen("),
-        "layered.inc": srccut.function(CLEAR, "static uint32_t *dc_seq(")
+        "layered.inc": srccut.function(CLEAR, "static struct DcSeq *dc_seq(")
         + srccut.function(CLEAR, "static int dc_by_layer(")
         + srccut.function(CLEAR, "static int dc_layered("),
         "lay.inc": srccut.function(PAR, "static void lay_clear(")

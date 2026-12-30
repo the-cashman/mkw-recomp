@@ -294,7 +294,18 @@ static uint64_t hang_ns(const VkCtx *c) {
 // see the upscaler's time too.
 static uint64_t cut_at, cut_rest_ns;   // completion thread
 static int cut_running;
-uint64_t vk_sync_cut_rest_ns(void) { return cut_running ? cut_rest_ns : 0; }
+uint64_t vk_sync_cut_rest_ns(void) {
+    if (!cut_running || !cut_rest_ns) return 0;
+    uint64_t elapsed = kern_now_ns() - cut_at;   // earlier callbacks already spent this much of the tail
+    return cut_rest_ns > elapsed ? cut_rest_ns - elapsed : 0;
+}
+
+// A tail already over when the callbacks end has no usable timing sample: it may have ended at any point during them.
+// In particular, do not teach the next frame that a slow write-back was time spent on the GPU.
+static void cut_finished(int had_tail) {
+    cut_rest_ns = had_tail ? kern_now_ns() - cut_at : 0;
+    cut_at = 0;
+}
 
 static int due(const PendQ *q, uint64_t reached) { return q->n && q->q[q->head].fence <= reached; }
 
@@ -343,10 +354,15 @@ static void run_due(PendQ *q, uint64_t reached) {   // st_lock held, left for ea
     }
 }
 
-// st_lock held: the game's side effects up to value ran; its waits end, for the empty submissions after it too.
 static uint64_t with_empty(uint64_t v);
+// st_lock held: the game's side effects up to value ran. Only a cut can release empty follow-ups ahead of the GPU.
 static void game_reached(uint64_t value) {
-    uint64_t was = gdone, v = with_empty(value > gdone ? value : gdone);
+    uint64_t was = gdone, v = value > gdone ? value : gdone;
+    if (v > done) {
+        uint64_t first = v;
+        v = with_empty(v);
+        if (v > first) vk_tl_reached(first, v, 0);
+    }
     if (v == was) return;
     __atomic_store_n(&gdone, v, __ATOMIC_RELEASE);
     plat_cond_broadcast(&cv_done);
@@ -434,6 +450,9 @@ static void completion_main(void *arg) {
                 continue;
             }
             plat_mutex_unlock(&st_lock);
+            uint64_t seen;   // discard this timing sample if the GPU finished during run_due; still wait for host visibility
+            if (cut_at && vkGetSemaphoreCounterValue(c->device, c->timeline, &seen) == VK_SUCCESS && seen >= want)
+                cut_finished(0);
             VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
                                       .pSemaphores = &c->timeline, .pValues = &want};
             __atomic_store_n(&comp_gpu_since, (int64_t)kern_now_ns(), __ATOMIC_RELAXED);
@@ -474,10 +493,10 @@ static void completion_main(void *arg) {
                 vk_crumbs_report_hang();
                 hang_logged = 1;
             }
-            if (cut_at && reached >= want) cut_rest_ns = kern_now_ns() - cut_at, cut_at = 0;
+            if (cut_at && reached >= want) cut_finished(1);
             plat_mutex_lock(&st_lock);
             if (reached > issued) reached = issued;
-            if (reached > done && gdone <= done) vk_tl_reached(done, reached, 0);
+            if (reached > gdone) vk_tl_reached(gdone, reached, 0);
             if (ended) slow_of = ended, slow_after = issued;
             else if (slow_of && reached > slow_after) {   // lastrun.py reads "it was slow, not hung"
                 rt_log("vk: the GPU finished submission %llu after submission %llu: it was slow, not hung",
@@ -528,6 +547,7 @@ void vk_sync_start(void) {
         }
         plat_mutex_lock(&st_lock);
         issued = done = gdone = now;
+        cut_at = cut_rest_ns = 0;
         if (reserved < now) reserved = now;
         stop = 0;
         plat_mutex_unlock(&st_lock);
@@ -670,7 +690,7 @@ VkCommandBuffer vk_sync_cut(void) {
     return cb;
 }
 
-void vk_sync_cut_cancel(void) { cut_part = 0; }
+void vk_sync_cut_cancel(void) { cut_part = 0, vk_exec_tail = 0; }
 
 // MKW_EARLY_PART (core/memory/memory_early_sub.c): the ops of its submission the next part's commands hold, set by its
 // caller (vk_exec.c maybe_split, vk_exec_par.c send_ready); the pages early reads wait for that are final there get

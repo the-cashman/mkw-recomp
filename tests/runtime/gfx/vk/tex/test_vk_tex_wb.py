@@ -61,7 +61,7 @@ static uint64_t vk_sync_fence_done(void) { return fence_now; }
 static uint64_t game_now;   // the GPU is past the cut of this one (MKW_FENCE_CUT)
 static uint64_t vk_sync_game_done(void) { return game_now > fence_now ? game_now : fence_now; }
 static int wb_at_fence(const nvn_texdesc *d, uint64_t n) { (void)d; return n <= 65536; }
-static int nvn_tex_is_linear(const nvn_texdesc *d) { (void)d; return 1; }
+static int nvn_tex_is_linear(const nvn_texdesc *d) { (void)d; return 0; }
 static uint32_t mip(int v, uint32_t l) { return (uint32_t)v >> l; }
 static int owned_lower(uint64_t a) { int i = 0; while (i < nowned && owned[i]->pub.addr < a) i++; return i; }
 static int rewritten_since_gpu(const Tex *e) { (void)e; return 0; }
@@ -70,14 +70,22 @@ static int region_of(const tex_t *t, const view_t *v, const NVNcopyRegion *r, ui
     *g = (Region){sizeof(int), 1};
     return 1;
 }
-static int image_read_record_in(VkCommandBuffer cb, Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd) {
-    (void)cb, (void)g, (void)r;
-    copies++, live++;
+static int fail_at, tries;
+static int image_read_prepare(const Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd, int pre) {
+    (void)g, (void)r;
+    if (pre && ++tries == fail_at) return 0;
+    live++;
     *rd = (TexRead){e->image, 1};
     return 1;
 }
+static void image_read_record_in(VkCommandBuffer cb, Tex *e, const Region *g, const NVNcopyRegion *r, const TexRead *rd) {
+    (void)cb, (void)e, (void)g, (void)r;
+    if (!rd->live) abort();
+    copies++;
+}
 static int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd) {
-    return image_read_record_in(0, e, g, r, rd);
+    copies++;
+    return image_read_prepare(e, g, r, rd, 0);
 }
 static void image_read_rows(const Region *g, TexRead *rd, uint8_t *mem) {
     (void)g;
@@ -110,7 +118,42 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 2; i++)
         tx[i] = (Tex){.t = {{8, 8, 1, 1}, {256}}, .pub = {0x1000 * (uint64_t)(i + 1), 1, 1, 0}};
     render(0, 11, 5);
-    vk_texture_wb_prerecord(1, 5, !strcmp(c, "cut"));
+    if (!strncmp(c, "fail", 4) || !strcmp(c, "layers")) {
+        tx[0].pub.layers = tx[0].pub.levels = 2;
+        if (c[0] == 'f') fail_at = atoi(c + 4);
+        int commands = vk_texture_wb_prerecord(1, 5, 0);
+        printf("%d %d %d %d ", commands, copies, live, npre);
+        fence_now = 5;
+        at_fence(0);
+        printf("%d %d %d %d %d", tx[0].storage, copies, flushes, live, tx[0].gpu_dirty);
+        return 0;
+    }
+    if (!strncmp(c, "split", 5)) {
+        int ok = 1;
+        knob = strcmp(c, "split_off") != 0;
+        if (!strcmp(c, "split_fail")) render(1, 22, 5), fail_at = 2;
+        if (!strcmp(c, "split_full")) {
+            render(1, 22, 5);
+            while (npre < PRE_MAX - 1) pre[npre++].fence = 4;
+        }
+        int commands = vk_texture_wb_prerecord(1, 5, &ok);
+        printf("%d %d %d %d ", ok, commands, live, copies);
+        if (!strcmp(c, "split_full")) npre = 1, pre[0] = pre[PRE_MAX - 1];
+        fence_now = game_now = 5;
+        at_fence(0);
+        if (tx[1].gpu_dirty) at_fence(1);
+        printf("%d %d %d", tx[0].storage, tx[1].storage, live);
+        return 0;
+    }
+    int ok = 1;
+    vk_texture_wb_prerecord(1, 5, !strcmp(c, "cut") ? &ok : NULL);
+    if (!strcmp(c, "shutdown")) {
+        printf("%d ", live);
+        tex_wb_shutdown();
+        tex_wb_shutdown();
+        printf("%d %d", live, npre);
+        return 0;
+    }
     if (!strcmp(c, "twice")) vk_texture_wb_prerecord(1, 5, 0);
     if (!strcmp(c, "cut") || !strcmp(c, "end")) game_now = 5;   // the GPU is past the cut of 5, not done as a whole
     if (!strcmp(c, "again")) {   // rendered again by the next submission, which copies it too
@@ -141,6 +184,14 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.mark.parametrize(
     ("case", "says"),
     [
+        ("split", "1 3 1 1 11 0 0"),
+        ("split_off", "0 0 0 0 11 0 0"),
+        ("split_fail", "0 3 1 1 11 22 0"),  # keep the first copy, complete the rest at the full fence
+        ("split_full", "0 3 1 1 11 22 0"),
+        ("layers", "12 4 4 1 11 4 0 0 0"),  # both layers and levels in one pre-record
+        ("fail1", "0 0 0 0 11 4 1 0 0"),  # no staging available
+        ("fail4", "0 0 0 0 11 4 1 0 0"),  # last reservation fails, no partial commands or live staging
+        ("shutdown", "1 0 0"),  # no more submissions, staging goes before its pool
         ("copied", "11 1 0 0 0"),  # storage, copies made, batches waited for, staging left, still dirty
         ("twice", "11 1 0 0 0"),  # asked again at the submission's end: not copied again
         ("off", "11 1 1 0 0"),  # as before: a batch of its own after the fence

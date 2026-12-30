@@ -1627,16 +1627,16 @@ site logichz main 20dbef0 11000508 @page:x16 b9401610 5ac01111 2a101630 53057e10
 site logichz main 89d3a0 11000529 @page:x16 b9401610 0b100129   # tick: bob-omb +0x7fc steps since it landed, acts at >= a parameter
 site logichz main 89d884 11000508 @page:x16 b9401610 0b100108   # tick: bob-omb +0x784 steps into a swing of its swelling, 2 pi / parameter ea
 site logichz main 89db24 11000508 @page:x16 b9401610 0b100108   # tick: same, the copy in main+0x89d9e0
-site logichz main 89da84 11000514 @page:x16 b9401610 0b100114   # tick: bob-omb +0x778 steps with +0x77c set, goes off at >= a parameter (cmp 
+site logichz main 89da84 11000514 @page:x16 b9401610 0b100114   # tick: bob-omb +0x778 with +0x77c set, goes off at >= parameter (0x89da94)
 site logichz main 20db0c8 1100054a f81f0ff0 @page:x16 b9401610 0b10014a f84107f0   # tick: bob-omb +0x78c steps on the ground, compared with a parameter
 site logichz main 20db0e0 1100054a f81f0ff0 @page:x16 b9401610 0b10014a f84107f0   # tick: bob-omb +0x794 steps on the ground, compared with a parameter
 site logichz main a8b538 11000508 @page:x16 b9401610 5ac01111 2a101630 53057e10 0b100108   # tick0: hammer +8 steps in its phase +0xc; 0 runs the entry
 site logichz main a8b52c 11000508 @page:x16 b9401610 0b100108   # tick: hammer +0x94 steps in flight, compared with parameters (0xa8b42c, 0xa8
 site logichz main a8b588 11000508 @page:x16 b9401610 0b100108   # tick: hammer +0xd4 steps since it landed
-site logichz main 5bc148 11000508 @page:x16 b9401610 0b100108   # tick: item +0x1e8 steps on the ground, 0 runs the entry (0x5bc13c), acts at 
+site logichz main 5bc148 11000508 f81f0ff1 @page:x16 b9401610 5ac01111 2a101630 53057e10 0b100108 f84107f1   # tick0: item +0x1e8 on ground, 0 runs entry (0x5bc13c), >= 11 acts (0x5bc338)
 site logichz main 20eca44 11000688 @page:x16 b9401610 0b100288   # tick: blue shell +0x814 steps with +0x810 set, clears it at >= a parameter (
 site logichz main 20f3c94 51000508 @page:x16 b9401610 4b100108   # tick: green shell +0x254 countdown of its first steps, two moves each
-site logichz main a57754 11000509 @page:x9 b9401529 0b090109   # tick: Kamek's magic: age of an entry of its list (+0x120c), compared with a 
+site logichz main a57754 11000509 @page:x9 b9401529 0b090109   # tick: Kamek's magic list entry age (+0x120c), compared with a parameter
 # end of logichz step constants
 # The rest of the logichz set, by hand: per-step smoothings, springs, countdowns and contact pushes that the tables of
 # recomp/logic_steps.py have no kind for. Their slots start at 0xa00, clear of the generated ones.
@@ -2954,12 +2954,12 @@ site logichz main 497f6c 97ffd3a9 @page:x16 bd4a3e00 2d400821 bd400823 2d401444 
 site logichz main 20f1190 978e6f20 @page:x16 bd4a3e00 2d400821 bd400823 2d401444 bd400846 1e200821 1e200842 1e200863 1e200884 1e2008a5 1e2008c6 2d000821 bd000823 2d001444 bd000846 978e6f20   # same: blue shell on its way back to the path
 site logichz main 5bf864 97fb356b @page:x16 bd4a3e00 2d400821 bd400823 2d401444 bd400846 1e200821 1e200842 1e200863 1e200884 1e2008a5 1e2008c6 2d000821 bd000823 2d001444 bd000846 97fb356b   # same: green shell
 site logichz main 5bfdbc 97fb3415 @page:x16 bd4a3e00 2d400821 bd400823 2d401444 bd400846 1e200821 1e200842 1e200863 1e200884 1e2008a5 1e2008c6 2d000821 bd000823 2d001444 bd000846 97fb3415   # same: green shell, first step
-# A green shell and a fireball keep a position of their own, one step on for each 60 Hz frame, and send the body there. The images
-# that reach it begin and end anywhere in a 60 Hz frame, so the body goes to where the item is one 60 Hz frame after this
-# image's start: 1 + the part of a frame run (clock60 - frames60) - 60/N steps on, 0 at 60 fps. Without it a shell of
-# 60 m/s went at 42 to 71 m/s from one 60 Hz frame to the next at 144 fps.
-site logichz main 5bf850 97fb3744 @page:x16 b9401611 bd403200 1e220221 1e213800 bd4a3e02 1e223800 1e2e1002 1e222800 b946e271 1e220221 1e210800 52a84e11 1e270221 bd457662 1e211842 1e200842 bd457a63 1e200863 bd400c64 bd452e65 bd40f266 1f0210a4 1f0310c4 bd000c64 bd401c64 bd453265 bd40f666 1f0210a4 1f0310c4 bd001c64 bd402c64 bd453665 bd40fa66 1f0210a4 1f0310c4 bd002c64 97fb3744   # one 60 Hz frame after the image's start: green shell (direction +0x52c, speed +0x574, fall +0x578, +0x6e0 moves an update)
-site logichz main 249ff0 94090d5c @page:x16 b9401611 bd403200 1e220221 1e213800 bd4a3e02 1e223800 1e2e1002 1e222800 52a84e11 1e270221 bd468a62 1e211842 1e200842 bd468e63 1e200863 bd400c64 bd467e65 bd40f266 1f0210a4 1f0310c4 bd000c64 bd401c64 bd468265 bd40f666 1f0210a4 1f0310c4 bd001c64 bd402c64 bd468665 bd40fa66 1f0210a4 1f0310c4 bd002c64 94090d5c   # same: fireball (direction +0x67c, speed +0x688, fall +0x68c)
+# A green shell and a fireball keep a position of their own, one step on for each 60 Hz frame, and send the body there.
+# At 144 fps an item of 60 m/s went at 42 to 71 m/s. Aim one 60 Hz frame beyond the step's start by adding
+# 1 + clock60 - frames60 - 60/N steps of motion, zero at 60 fps. When an image takes two steps, both see the same
+# final phase. LogicData.item_bias (+0x34) adjusts their common target for the distance over the whole image.
+site logichz main 5bf850 97fb3744 @page:x16 b9401611 bd403200 1e220221 1e213800 bd4a3e02 1e223800 1e2e1002 1e222800 bd403602 1e222800 b946e271 1e220221 1e210800 52a84e11 1e270221 bd457662 1e211842 1e200842 bd457a63 1e200863 bd400c64 bd452e65 bd40f266 1f0210a4 1f0310c4 bd000c64 bd401c64 bd453265 bd40f666 1f0210a4 1f0310c4 bd001c64 bd402c64 bd453665 bd40fa66 1f0210a4 1f0310c4 bd002c64 97fb3744   # green shell (direction +0x52c, speed +0x574, fall +0x578, +0x6e0 moves an update)
+site logichz main 249ff0 94090d5c @page:x16 b9401611 bd403200 1e220221 1e213800 bd4a3e02 1e223800 1e2e1002 1e222800 bd403602 1e222800 52a84e11 1e270221 bd468a62 1e211842 1e200842 bd468e63 1e200863 bd400c64 bd467e65 bd40f266 1f0210a4 1f0310c4 bd000c64 bd401c64 bd468265 bd40f666 1f0210a4 1f0310c4 bd001c64 bd402c64 bd468665 bd40fa66 1f0210a4 1f0310c4 bd002c64 94090d5c   # same: fireball (direction +0x67c, speed +0x688, fall +0x68c)
 # What the items' other methods add each image: 60/N of a step.
 site logichz main 4da740 1e203820 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f8400 bd400bff f84107f0   # added every step -> every frame: a shell's spin, +0x5a4
 site logichz main 20ecd18 1e203820 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f8400 bd400bff f84107f0   # same: blue shell over its target
@@ -2972,7 +2972,7 @@ site logichz main a8b4f0 1e212800 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0400 
 site logichz main a8b844 1e203820 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f8400 bd400bff f84107f0   # same: shrinking to it
 site logichz main 89d728 1e212800 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0400 bd400bff f84107f0   # same: bob-omb's swelling, +0x780
 site logichz main 89dae8 1e212800 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0400 bd400bff f84107f0   # same
-site logichz main 5bbb58 bd408ee3 bd408ee3 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1e3f0863 bd400bff f84107f0   # lerp k from the parameters, k*60/N: a lying item's up turning to the ground's
+site logichz main 5bbb58 bd408ee3 bd408ee3 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1e3f0863 bd400bff f84107f0   # first-order k*60/N for a parameter read at run time, a lying item's up turning to the ground's
 site logichz main 5bc198 bd408ae2 bd408ae2 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1e3f0842 bd400bff f84107f0   # same: its up turning in the air
 # A fireball (5c1250, 20e21d0), a boomerang (4999c0), Kamek's magic (a56c40) and a bob-omb that rolls or walks (89cf50, 20dbdf0): the same
 # with only the part that moves it held back, as the rest of these updates reads the body's contacts of each image. A call

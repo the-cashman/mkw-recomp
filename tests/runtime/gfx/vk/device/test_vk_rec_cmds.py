@@ -67,7 +67,7 @@ void *rec_put(uint32_t op, size_t bytes) {
     pk = &ring[1], pk_bytes = 8 * (n - 1);
     return pk;
 }
-void rec_pub(void) { npk++; }
+void rec_pub(void) { if (!rec_l.on) npk++; }
 void rec_fallback(void) {
     nfallback++;
     printf("fallback\n");
@@ -283,6 +283,17 @@ int main(int argc, char **argv) {
         writes[1].pNext = &next;
         rec_push(f_push, cb, 0, H(9), 2, 2, writes);
         printf("packets %d fallbacks %d\n", npk, nfallback);
+    } else if (!strcmp(t, "local-diff")) {
+        struct Cb chunk;
+        rec_diff_on = 1;
+        rec_l.cb = &chunk;
+        uint64_t tpl[6] = {21, 0, 256, 22, 64, 65536};
+        rec_push_tpl(f_tpl, &chunk, H(7), H(9), 1, tpl, sizeof tpl);
+        rc_vkCmdBindDescriptorSets(&chunk, 0, H(9), 0, 3, dsets, 3, dyn);
+        printf("chunk %d offsets %d published\n", nlz, npk);
+        rec_l.cb = NULL;
+        rc_vkCmdBindDescriptorSets(cb, 0, H(9), 0, 3, dsets, 0, NULL);
+        printf("ring %d offsets %d published\n", nlz, npk);
     } else if (!strcmp(t, "diff")) {   // MKW_REC_DIFF: words that may move
         rec_diff_on = 1;
         rc_vkCmdBindDescriptorSets(cb, 0, H(9), 0, 3, dsets, 3, dyn);
@@ -369,6 +380,10 @@ def test_a_pnext_chain_falls_back(exe: Path) -> None:
         "fallback", "direct PipelineBarrier2", "fallback", "direct BeginRendering", "fallback", "direct BeginRendering",
         "fallback", "direct push", "packets 0 fallbacks 4",
     ]  # fmt: skip
+
+
+def test_local_descriptors_leave_the_ring_diff_alone(exe: Path) -> None:
+    assert run(exe, "local-diff") == ["chunk 0 offsets 0 published", "ring 0 offsets 1 published"]
 
 
 def test_rec_diff_notes_the_words_that_move(exe: Path) -> None:

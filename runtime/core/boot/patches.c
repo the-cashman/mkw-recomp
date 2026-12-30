@@ -234,9 +234,10 @@ typedef struct {
     uint32_t steps;      // of the image, for what takes its count from the frame object (main+0x70f98c, 0x242cd9c)
     float clock60;       // what a clock kept in 60 Hz frames as a float adds to its whole part each step: the step's
                          // frames plus the part of the next one already run (120 fps: 0.5, 1, 0.5, 1)
+    float item_bias;     // extra lead of a green shell's or fireball's target when all steps read the same clock60
 } LogicData;
 #define LOGIC_GRID 0x38   // after LogicData and below the slots: not 0 when a racer on the grid ran a step (main+0x643ad0)
-_Static_assert(sizeof(LogicData) == 52, "recomp/patches-mkw*.txt load LogicData's fields at these offsets");
+_Static_assert(sizeof(LogicData) == LOGIC_GRID, "recomp/patches-mkw*.txt load LogicData's fields at these offsets");
 static uint64_t logic_page;               // the patch page, from logic_hz_set
 static uint32_t logic_acc[2];             // 60 Hz frames owed times MKW_LOGIC_HZ, below it, by the images up to 1/60 s and
 static uint32_t logic_acc_hz;             // by the longer ones (logic_data): the game thread alone runs them
@@ -280,7 +281,7 @@ static void logic_data(LogicData *d, uint32_t hz, uint32_t interval) {
     *d = (LogicData){1.0f / n, n, 2.0f / n, n / 2.0f, 0.5f / n, console ? 1 : frames,
                      console ? (float)frames : 60.0f / n, n * (59.999996f / 60.0f), -1.0f / n, frames ? 0 : 1u << 30, frames,
                      console ? frames : 1,
-                     (float)(console ? 1 : frames) + (float)logic_acc[0] / (float)hz};
+                     (float)(console ? 1 : frames) + (float)logic_acc[0] / (float)hz, 0};
 }
 
 // The logichz set where the frame's delegate copies NVN's present interval to the ModuleSystem (1.0.0 main+0x45e790
@@ -355,7 +356,7 @@ int frame_free_begin(void) {
     const uint32_t most = (uint32_t)frame_free_steps_max();
     if (whole > most) whole = most;
     free_image.dt = dt < most / 60.0 ? dt : most / 60.0;
-    free_image.whole = whole, free_image.steps = whole > 1 ? whole : 1, free_image.part = acc < PART_MAX ? acc : PART_MAX;
+    free_image.whole = whole, free_image.steps = whole > 1 ? whole : 1, free_image.part = acc;
     free_image.ready = 1;
     return (int)free_image.steps;
 }
@@ -366,15 +367,33 @@ int frame_free_begin(void) {
 // a step, at most 60 times a second as on the console; the picture still moves in every image.
 int frame_pad_tick(void) { return !frame_free() || free_image.whole != 0; }
 
+// A green shell or fireball moves its own target one metre per tick at 60 m/s. Its body closes h = 60 * step of
+// the gap each time, leaving q = 1 - h. The target lead computed from the image's final phase fits the last step.
+// With k steps left after this one, its ideal lead is k*q more and its effect on the final position weighs q^k.
+// All steps share one page, so give them the weighted mean. Two steps need q*q/(1+q) extra (without it a 58 Hz
+// image averaged 53 m/s and the next 67). This fixes distance across the image. If the following image has no
+// tick the body keeps the last step's velocity. Only long-running clocks need PART_MAX, so restore any clipped phase.
+static float item_bias(uint32_t steps, double dt, double clipped) {
+    if (steps == 1) return (float)clipped;
+    double q = 1 - 60 * dt / steps, weight = 1, total = 1, extra = 0;
+    for (uint32_t k = 1; k < steps; k++) {
+        weight *= q;
+        total += weight;
+        extra += weight * k * q;
+    }
+    return (float)(clipped + extra / total);
+}
+
 static void logic_data_free(LogicData *d) {
     if (!free_image.ready) frame_free_begin();
     free_image.ready = 0;
     uint32_t steps = free_image.steps, whole = free_image.whole, frame = whole != 0;
+    double part = free_image.part < PART_MAX ? free_image.part : PART_MAX;
     float step = (float)(free_image.dt / steps), n = 1.0f / step;
     logic_slots_fill(60.0f * step);
     *d = (LogicData){step, n, 2.0f * step, n / 2.0f, step / 2.0f, frame, (float)(free_image.dt * 60.0),
                      n * (59.999996f / 60.0f), -step, frame ? 0 : 1u << 30, whole, steps,
-                     (float)(frame + free_image.part)};
+                     (float)(frame + part), item_bias(steps, free_image.dt, free_image.part - part)};
     free_ran = 1;
     free_world_step(step);
 }
@@ -636,23 +655,23 @@ static int is_16x9(const float *m) {
 // check asks both and keeps the platform's answer, counting where they differ. With MKW_TRACE=perf, or in check mode,
 // a line every 10 s counts the checks, those the books answered and the platform's calls with their time.
 enum { PANE_CHECKS, PANE_BOOKS, PANE_ASKED, PANE_ASK_NS, PANE_ASK_MAX_NS, PANE_BOOKS_ONLY, PANE_PLAT_ONLY, PANE_STATS };
-static volatile int64_t pane_stat[2][PANE_STATS];   // [rt_ab()]
+static volatile int64_t pane_stat[2][PANE_STATS];   // [schedule side]
 static volatile int64_t pane_report_ns;              // plat_now_ns of the last line, 0 before the first check
-static volatile int pane_mode_v = -1;                // 0, 1, 2 (ab), 3 (check)
+static volatile int pane_mode_v = -1;                // 0, 1, A/B schedules or check
 
 static int pane_mode(void) {
     int m = __atomic_load_n(&pane_mode_v, __ATOMIC_ACQUIRE);
     if (m >= 0) return m;
     const char *e = cfg_get("MKW_UI_PANE_MAP");
-    m = e && !strcmp(e, "check") ? 3 : rt_knob("UI_PANE_MAP", "1");
+    m = e && !strcmp(e, "check") ? RT_KNOB_SPECIAL : rt_knob("UI_PANE_MAP", "1");
     int unset = -1;
     if (!__atomic_compare_exchange_n(&pane_mode_v, &unset, m, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return unset;
-    if (e && *e && strcmp(e, "0") && strcmp(e, "1") && strcmp(e, "ab") && strcmp(e, "check"))
-        rt_log("patches: MKW_UI_PANE_MAP=%s is not 0, 1, ab or check: 1", e);
+    if (m == 1 && e && *e && strcmp(e, "1"))
+        rt_log("patches: MKW_UI_PANE_MAP=%s is not 0, 1, ab, ba, ab2, ab3 or check: 1", e);
     if (m != 1)
-        rt_log("patches: UI pane checks by %s (MKW_UI_PANE_MAP)", m == 0 ? "the platform"
-                                                                  : m == 2 ? "the game's books in the B blocks"
-                                                                           : "both, the platform's answer kept");
+        rt_log("patches: UI pane checks by %s (MKW_UI_PANE_MAP)",
+               m == 0 ? "the platform" : m == RT_KNOB_SPECIAL ? "both, the platform's answer kept"
+               : m == 3 ? "the game's books in the A blocks" : "the game's books in the B blocks");
     return m;
 }
 
@@ -668,7 +687,7 @@ static void pane_report(void) {
         for (int k = 0; k < PANE_STATS; k++) v[k] = plat_xchg64(&pane_stat[b][k], 0);
         if (!v[PANE_CHECKS]) continue;
         char differ[96] = "";
-        if (pane_mode() == 3)
+        if (pane_mode() == RT_KNOB_SPECIAL)
             snprintf(differ, sizeof differ, "; readable to the books only %lld, to the platform only %lld",
                      (long long)v[PANE_BOOKS_ONLY], (long long)v[PANE_PLAT_ONLY]);
         rt_log("patches: UI pane checks%s in %.1f s: %lld, %lld by the game's books, %lld asked the platform (%.2f ms, "
@@ -681,12 +700,14 @@ static void pane_report(void) {
 
 static int pane_readable(uint64_t a, uint64_t n) {
     if (a + n < a) return 0;   // past 2^64: Linux's plat_mem_readable says 1 to such a range (its loop never runs)
-    int mode = pane_mode();
-    if (mode != 3 && !(rt_trace & RT_TRACE_PERF))
-        return (RT_KNOB_ON(mode) && mem_guest_readable(a, n)) || plat_mem_readable(a, n);
-    int b = rt_ab(), books = (mode == 3 || (mode == 2 ? b : mode)) && mem_guest_readable(a, n), plat = 0;
+    int mode = pane_mode(), checking = mode == RT_KNOB_SPECIAL;
+    int use_books = checking || RT_KNOB_ON(mode);
+    if (!checking && !(rt_trace & RT_TRACE_PERF))
+        return (use_books && mem_guest_readable(a, n)) || plat_mem_readable(a, n);
+    int b = mode == 4 || mode == 5 ? use_books : rt_ab();
+    int books = use_books && mem_guest_readable(a, n), plat = 0;
     volatile int64_t *s = pane_stat[b];
-    if (mode == 3 || !books) {
+    if (checking || !books) {
         uint64_t t0 = plat_now_ns();
         plat = plat_mem_readable(a, n);
         int64_t ns = (int64_t)(plat_now_ns() - t0), max = __atomic_load_n(&s[PANE_ASK_MAX_NS], __ATOMIC_RELAXED);
@@ -697,9 +718,9 @@ static int pane_readable(uint64_t a, uint64_t n) {
     }
     plat_inc64(&s[PANE_CHECKS]);
     if (books) plat_inc64(&s[PANE_BOOKS]);
-    if (mode == 3 && books != plat) plat_inc64(&s[books ? PANE_BOOKS_ONLY : PANE_PLAT_ONLY]);
+    if (checking && books != plat) plat_inc64(&s[books ? PANE_BOOKS_ONLY : PANE_PLAT_ONLY]);
     pane_report();
-    return mode == 3 ? plat : books || plat;
+    return checking ? plat : books || plat;
 }
 
 // The pane whose material host_ui_proj sets up: the panes' draws (main+0x16ac070...) pass its global matrix (pane +
