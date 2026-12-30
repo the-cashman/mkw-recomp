@@ -84,7 +84,8 @@ static int image_region(const Tex *e, const Region *g, const NVNcopyRegion *r, R
     return 1;
 }
 
-int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd) {
+// in: the command buffer the copy goes into (a submission's end, vk_tex_wb.c); VK_NULL_HANDLE: the open upload batch.
+int image_read_record_in(VkCommandBuffer in, Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd) {
     static volatile int32_t n_astc, n_ds;
     VkImageAspectFlags aspect;
     if (e->f.astc_bw) {
@@ -111,14 +112,18 @@ int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *
                                     .imageSubresource = {aspect, gd.level, g->is3d ? 0 : g->layer0 + (uint32_t)r->zoffset + (uint32_t)z, 1},
                                     .imageOffset = {r->xoffset, r->yoffset, g->is3d ? r->zoffset + z : 0},
                                     .imageExtent = {w, h, 1}};
-    VkCommandBuffer cb = vk_upload_begin();
+    VkCommandBuffer cb = in ? in : vk_upload_begin();
     barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     vkCmdCopyImageToBuffer(cb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, rd->sb, (uint32_t)g->nz, rg);
     barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
             VK_ACCESS_2_HOST_READ_BIT);
-    vk_upload_end();
+    if (!in) vk_upload_end();
     free(rg);
     return 1;
+}
+
+int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd) {
+    return image_read_record_in(VK_NULL_HANDLE, e, g, r, rd);
 }
 
 void image_read_rows(const Region *g, TexRead *rd, uint8_t *mem) {
