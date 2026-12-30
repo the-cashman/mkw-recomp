@@ -383,6 +383,7 @@ static const CfgRow rows[] = {
     K("CLEAR_CENSUS"),
     K("CLEAR_LOAD_OP"),
     K("CLEAR_RUN"),
+    K("COND_QUIET"),   // vk_place.c: a signal nobody waits for makes no system call
     K("COND_TRACE"),
     K("COPY_CACHE"),
     K("COPY_CHECK"),
@@ -558,6 +559,7 @@ static const CfgRow rows[] = {
     K("LAZY_COMMIT"),
     K("LAZY_POOLS"),
     K("LOCALE"),
+    K("LOCK_SPIN"),   // vk_place.c: the recording threads spin longer on a taken lock before they sleep
     K("LOD_DYNAMIC"),
     K("LOGIC_HZ_TT"),
     K("MAPV_DRAIN"),

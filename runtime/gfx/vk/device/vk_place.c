@@ -88,8 +88,23 @@ static void helpers_place(uint64_t mask) {
 // was to help while the chunk threads waited for both: with four players "vk usnap" began 0.9 ms after it was asked,
 // 0.01 once it ran with the frame's threads, and the first chunk went out 0.9 ms earlier; the frame took 1.8 ms
 // less (MKW_AB and its inverted twin, twice each; Ryzen 5 5600X, 27/12/2026).
+// MKW_LOCK_SPIN (default 0; "ab"; Linux): the threads that record (chunks, replay, walk, snapshot) spin LOCK_SPIN_US on a taken
+// lock before they sleep. In the slowest tenth of the first chunks (24-kart Grand Prix, guest-p8 and p7, 30/12/2026) the thread
+// slept ~7 times on a lock another chunk thread gave back after ~14 us, and then waited 0.38 ms for a processor, its own being
+// taken: 0.53 of 1.36 ms off the processor, against 0.06 of 0.73 in the others.
+#define LOCK_SPIN_US 20
+static void patience(void) {
+    static int mode = -1;
+    static _Thread_local int at;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (m < 0) __atomic_store_n(&mode, m = rt_knob("LOCK_SPIN", "0"), __ATOMIC_RELAXED);
+    int on = RT_KNOB_ON(m);
+    if (on != at) plat_lock_patience(on ? LOCK_SPIN_US : 0), at = on;
+}
+
 static uint64_t frame_mask, replay_mask;   // while the replay thread has a processor of its own, else 0
 void vk_place_helper(void) {
+    patience();
     static int mode = -1;
     static _Thread_local uint64_t at;
     if (mode < 0) mode = rt_knob("HELPERS_APART", "1");
@@ -199,6 +214,7 @@ static void slices(void) {
 
 // Before each job of a chunk thread: its slice, when it changed.
 void vk_place_chunk(void) {
+    patience();
     static _Thread_local uint32_t at;
     uint32_t g = __atomic_load_n(&slice_gen, __ATOMIC_ACQUIRE);
     if (g != at) plat_thread_slice(__atomic_load_n(&slice_chunk, __ATOMIC_RELAXED)), at = g;
@@ -288,6 +304,11 @@ void vk_replay_place(void) {
     }
     int up = frame_prio(all);
     slices();
+    patience();
+    // MKW_COND_QUIET (default 0; "ab"; Linux): a signal nobody waits for makes no system call, in the whole runtime
+    static int quiet = -1, qon;
+    if (quiet < 0) quiet = rt_knob("COND_QUIET", "0");
+    if (RT_KNOB_ON(quiet) != qon) plat_cond_quiet(qon = RT_KNOB_ON(quiet));
     int on = RT_KNOB_ON(mode), fon = fmode ? RT_KNOB_ON(fmode) : 0, son = smode ? RT_KNOB_ON(smode) : 0,
         lon = on && lmode && RT_KNOB_ON(lmode), con = cmode ? RT_KNOB_ON(cmode) : 0,
         pon = on && pmode && RT_KNOB_ON(pmode),

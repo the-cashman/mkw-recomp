@@ -19,6 +19,7 @@ on model CPUs (cores, L3 groups, fast and slow processors) that print each affin
   PLAT_PRIO_HIGHEST, nothing placed.
 - MKW_SLICE (off by default): a short scheduler slice for the process, the chunk threads back on the system's own unless
   MKW_SLICE_CHUNKS asks for it too; each set once per change.
+- MKW_LOCK_SPIN and MKW_COND_QUIET (off by default): told to the platform once per change.
 - the placement is redone only when something changed; a replay thread that cannot be pinned puts everything back.
 
 Usage: uv run pytest tests/runtime/gfx/vk/device/test_vk_place.py
@@ -83,6 +84,8 @@ enum { PLAT_PRIO_NORMAL = 0, PLAT_PRIO_HIGHEST = 2 };
 static void plat_thread_priority(int prio) { printf("priority %d\n", prio); }
 static int plat_process_slice(uint32_t us) { printf("process slice %u\n", us); return 1; }
 static int plat_thread_slice(uint32_t us) { printf("chunk slice %u\n", us); return 1; }
+static void plat_lock_patience(uint32_t us) { printf("patience %u\n", us); }
+static void plat_cond_quiet(int on) { printf("quiet %d\n", on); }
 static int vk_exec_par_threads(void) { return nt_chunks; }
 static void vk_exec_par_priority(int prio) { printf("chunks priority %d\n", prio); }
 static void vk_exec_par_place(const uint64_t *masks, int n, int active) {
@@ -333,6 +336,13 @@ def test_slices_once_for_the_process_and_the_chunk_threads(exe: Path) -> None:
     assert helper[-1] == ["chunk slice 0"]  # back to the system's own after the process's walk, once
     assert run(exe, PLAIN6, SLICE="1", SLICE_CHUNKS="1") == [["process slice 300"], [], []]
     assert helper[-1] == ["chunk slice 300"]
+
+
+def test_lock_patience_and_quiet_signals_once(exe: Path) -> None:
+    # the replay thread's; the helper's and the chunk thread's are this same thread to the model: told once
+    assert run(exe, PLAIN6, LOCK_SPIN="1", COND_QUIET="1") == [["patience 20", "quiet 1"], [], []]
+    assert helper[-1] == []
+    assert run(exe, PLAIN6, LOCK_SPIN="ab", COND_QUIET="ab") == [[], [], []]
 
 
 def test_slices_left_alone_by_default(exe: Path) -> None:

@@ -165,6 +165,11 @@ typedef struct { void *p; } PlatCond;
 #define PLAT_MUTEX_INIT {0}
 #define PLAT_COND_INIT {0}
 void plat_mutex_init(PlatMutex *m);
+// How long the calling thread spins on a lock another holds before it sleeps, in microseconds; 0: the default, a microsecond or
+// less. For a thread whose processor another takes the moment it sleeps. Linux; elsewhere it does nothing.
+void plat_lock_patience(uint32_t us);
+// Whether a signal or a broadcast nobody waits for makes no system call (1) or always does (0, as at the start). Linux.
+void plat_cond_quiet(int on);
 void plat_mutex_lock(PlatMutex *m);
 void plat_mutex_lock_from(PlatMutex *m, uintptr_t ra);   // ra: the caller MKW_LOCK_PROF names (plat_rmutex_lock's)
 int plat_mutex_trylock(PlatMutex *m);     // 1 when acquired

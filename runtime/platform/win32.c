@@ -235,6 +235,10 @@ void plat_thread_background(void) {}
 int plat_process_slice(uint32_t us) { (void)us; return 0; }   // Windows has no slice per thread
 int plat_thread_slice(uint32_t us) { (void)us; return 0; }
 
+// Windows' SRW locks spin as they see fit, and a wake nobody waits for stays in user mode.
+void plat_lock_patience(uint32_t us) { (void)us; }
+void plat_cond_quiet(int on) { (void)on; }
+
 uint64_t plat_thread_cpu_ns(uint32_t tid) {
     HANDLE th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
     FILETIME a, b, k, u;

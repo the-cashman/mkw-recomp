@@ -85,6 +85,16 @@ void plat_sleep_ms(uint32_t ms) {
 #define LK_S 0x40000000u
 #define LK_R 0x3fffffffu
 #define LK_SPINS 64
+static __thread uint32_t lk_patience;   // ns past LK_SPINS (plat_lock_patience)
+void plat_lock_patience(uint32_t us) { lk_patience = us * 1000; }
+
+// Past LK_SPINS: 1 to spin on, 0 to sleep. until: when to sleep, 0 not set yet; the clock is asked every 16 pauses.
+static int lk_spin_on(int spin, uint64_t *until) {
+    if (!lk_patience) return 0;
+    if (!*until) *until = plat_now_ns() + lk_patience;
+    else if (!(spin & 15) && plat_now_ns() >= *until) return *until = 0, 0;   // awake again it has the time once more
+    return 1;
+}
 
 static long futex(volatile uint32_t *w, int op, uint32_t val, const struct timespec *ts) {
     return syscall(SYS_futex, w, op | FUTEX_PRIVATE_FLAG, val, ts, NULL, 0);
@@ -183,7 +193,7 @@ int plat_lock_report(int holds, char *buf, int size) {
 
 static inline __attribute__((always_inline)) void lock_at(PlatMutex *m, uintptr_t ra) {
     volatile uint32_t *w = lk(m);
-    uint64_t t0 = 0;
+    uint64_t t0 = 0, until = 0;
     for (int spin = 0;; spin++) {
         uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!(s & (LK_W | LK_R))) {
@@ -195,7 +205,7 @@ static inline __attribute__((always_inline)) void lock_at(PlatMutex *m, uintptr_
             continue;
         }
         if (!spin) t0 = lp_begin();
-        if (spin < LK_SPINS) plat_pause();
+        if (spin < LK_SPINS || lk_spin_on(spin, &until)) plat_pause();
         else lk_sleep(w, s);
     }
 }
@@ -220,7 +230,7 @@ int plat_mutex_trylock_shared(PlatMutex *m) {
 
 void plat_mutex_lock_shared(PlatMutex *m) {
     volatile uint32_t *w = lk(m);
-    uint64_t t0 = 0;
+    uint64_t t0 = 0, until = 0;
     for (int spin = 0;; spin++) {
         uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!(s & (LK_W | LK_S))) {
@@ -231,7 +241,7 @@ void plat_mutex_lock_shared(PlatMutex *m) {
             continue;
         }
         if (!spin) t0 = lp_begin();
-        if (spin < LK_SPINS) plat_pause();
+        if (spin < LK_SPINS || lk_spin_on(spin, &until)) plat_pause();
         else lk_sleep(w, s);
     }
 }
@@ -243,36 +253,46 @@ void plat_mutex_unlock_shared(PlatMutex *m) {
 }
 
 // ---- condition variables: a sequence number in the first 32 bits. A waiter reads it before releasing the lock and
-// sleeps only while it is unchanged, so a signal between the release and the sleep is not lost.
+// sleeps only while it is unchanged, so a signal between the release and the sleep is not lost. The upper 32 bits count
+// the threads waiting, so a signal can see that nobody does (plat_cond_quiet). A waiter counts itself with the lock still
+// held, in the step that reads the sequence number: who changes what it waits for under that lock and signals after sees it. A
+// signal is one step on the word, the last touch of it where nobody waits: the object may go with the wait's return.
+
+_Static_assert(sizeof(PlatCond) == 8 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "a sequence number and a count");
+#define CV_ONE (1ull << 32)
+static int cv_quiet;
+void plat_cond_quiet(int on) { __atomic_store_n(&cv_quiet, on, __ATOMIC_RELAXED); }
 
 static inline volatile uint32_t *cv(PlatCond *c) { return (volatile uint32_t *)&c->p; }
+static inline uint64_t cv_add(PlatCond *c, uint64_t n) { return __atomic_fetch_add((uint64_t *)&c->p, n, __ATOMIC_SEQ_CST); }
+
+static void cv_wake(PlatCond *c, int n) {
+    uint64_t was = cv_add(c, 1);
+    if (was >> 32 || !__atomic_load_n(&cv_quiet, __ATOMIC_RELAXED)) futex(cv(c), FUTEX_WAKE, (uint32_t)n, NULL);
+}
 
 void plat_cond_init(PlatCond *c) { c->p = 0; }
 
 void plat_cond_wait(PlatCond *c, PlatMutex *m) {
-    uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_RELAXED);
+    uint32_t seq = (uint32_t)cv_add(c, CV_ONE);
     plat_mutex_unlock(m);
     futex(cv(c), FUTEX_WAIT, seq, NULL);
+    cv_add(c, -CV_ONE);
     plat_mutex_lock(m);
 }
 
 int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
-    uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_RELAXED);
+    uint32_t seq = (uint32_t)cv_add(c, CV_ONE);
     struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
     plat_mutex_unlock(m);
     long r = futex(cv(c), FUTEX_WAIT, seq, &ts);
     int timed_out = r == -1 && errno == ETIMEDOUT;
+    cv_add(c, -CV_ONE);
     plat_mutex_lock(m);
     return !timed_out;
 }
 
-void plat_cond_signal(PlatCond *c) {
-    __atomic_add_fetch(cv(c), 1, __ATOMIC_RELEASE);
-    futex(cv(c), FUTEX_WAKE, 1, NULL);
-}
+void plat_cond_signal(PlatCond *c) { cv_wake(c, 1); }
 
-void plat_cond_broadcast(PlatCond *c) {
-    __atomic_add_fetch(cv(c), 1, __ATOMIC_RELEASE);
-    futex(cv(c), FUTEX_WAKE, INT_MAX, NULL);
-}
+void plat_cond_broadcast(PlatCond *c) { cv_wake(c, INT_MAX); }
 
