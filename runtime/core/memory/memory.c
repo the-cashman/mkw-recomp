@@ -77,7 +77,8 @@ static int reserve_at(uint64_t at, uint64_t size, int watch) { return plat_mem_r
 #define FRZ_SIZE (1ull << FRZ_SHIFT)
 #define FRZ_HOLD_MS 5000u
 static volatile uint8_t frz[RT_ADDRESS_LIMIT >> FRZ_SHIFT];
-static uint32_t thaw_ms[RT_ADDRESS_LIMIT >> FRZ_SHIFT];   // frz_lock: GetTickCount of the last thaw request, 0 never
+static uint32_t thaw_ms[RT_ADDRESS_LIMIT >> FRZ_SHIFT];   // frz_lock, or an atomic store (mem_thaw_pages): GetTickCount of
+                                                          // the last thaw request, 0 never
 static uint16_t no_frz[RT_ADDRESS_LIMIT >> FRZ_SHIFT];    // frz_lock: mem_freeze_hold holds, 0 none
 static volatile int32_t nfrz;
 PlatMutex frz_lock = PLAT_MUTEX_INIT;   // memory_int.h
@@ -134,7 +135,14 @@ void mem_thaw_pages(uint64_t base, const uint64_t *bits, uint64_t n) {
     mem_commit_range(base, n * PAGE);
     if (base + n * PAGE > RT_ADDRESS_LIMIT) n = (RT_ADDRESS_LIMIT - base) / PAGE;
 #define SET(k) (bits[(k) / 64] >> ((k) % 64) & 1)
+    uint32_t now = (uint32_t)plat_now_ms() | 1;   // the hold of mem_thaw: what write-backs write every frame is not frozen
     uint64_t k = 0;
+    while (k < n) {
+        uint64_t r = (base + k * PAGE) >> FRZ_SHIFT;
+        if (SET(k)) __atomic_store_n(&thaw_ms[r], now, __ATOMIC_RELAXED), k = (((r + 1) << FRZ_SHIFT) - base) / PAGE;
+        else k++;
+    }
+    k = 0;
     while (k < n && !(SET(k) && (mem_frozen(base + k * PAGE) ||
                                  (trapped && __atomic_load_n(&trapped[base / PAGE + k], __ATOMIC_ACQUIRE))))) k++;
     if (k == n) return;
