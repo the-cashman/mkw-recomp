@@ -9,7 +9,8 @@
 #include "vk_rec.h"
 #include "platform/platform.h"
 
-// MKW_REPLAY_CORE (default 1 with 6 physical cores or more and SMT, else 0; "ab" switches it with the A/B blocks): the
+// MKW_REPLAY_CORE (default 1 with 6 physical cores or more and SMT, but 0 on Linux with 8 or more on one L3, else 0; "ab"
+// switches it with the A/B blocks): the
 // replay thread alone on the last physical core (one of its logical processors, the sibling left idle) and every other
 // thread off that core. Hookshot measured the replay ~1.7x slower sharing a core with the game's threads; the
 // replay's recording is on the race frame's critical path (frame-carrera). rc-ab1..4
@@ -176,6 +177,14 @@ void vk_replay_place(void) {
         int cores = plat_cpu_cores(&all, &first);
         fast = plat_cpu_fast() & all;
         int def = cores >= 6 && __builtin_popcountll(all) > cores;
+#if defined(__linux__)
+        // 8 cores or more on one L3: the chunk threads record there (MKW_REPLAY_PAR, five of them), the replay thread mostly
+        // waits for them, and the core it kept to itself was the one they and the game's threads lacked: they shared
+        // theirs in 69 % of the samples. Given back, the mean frame is the same (-0.03 ms +-0.19, -0.05 +-0.08) and the
+        // slow ones are shorter: p95 -0.25 ms (0.06 to 0.51) on Moo Moo Meadows, frames over 8.33 ms 9.2 -> 6.2 %, p95
+        // -0.21 (0.07 to 0.28) on Rainbow Road (24 karts, 1 s blocks, Ryzen 7 5700X3D, RX 7900 XT, 30/12/2026).
+        if (cores >= 8 && plat_cpu_l3_of(0) == all && !(fast && fast != all)) def = 0;   // (not a hybrid CPU: fc-gc2 below)
+#endif
 #if defined(_WIN32)
         if (fast && fast != all) def = 0;   // a hybrid CPU (#1125)
         // 6C/12T Windows (Ryzen 5 5600, 2P 1080p in-run A/B p6-ab-rcore): taking 1 of 6 physical cores leaves 5 cores

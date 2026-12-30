@@ -64,9 +64,7 @@ typedef struct PoolRec {
     uint8_t *smap;                     // its mapping; offsets as in buf (from import_lo)
     uint8_t snc;                       // salloc is not coherent (or MKW_SHADOW_CACHED=1): shadow_flush, shadow_inval
     uint32_t sgen;                     // gen_lock: every page write stamped up to this generation is in the shadow
-    volatile uint8_t stouched;         // on the touched list: 1 the GPU may use it in the submission being recorded, 2
-                                       // expected to (vk_mem_shadow_ahead) and not resolved yet
-    uint64_t tseen;                    // atomic: the last large submission that resolved it (vk_mem_shadow_ahead)
+    volatile uint8_t stouched;         // on the touched list: the GPU may use it in the submission being recorded
     uint64_t ssub;                     // shadow_lock: the submission whose shadow sync last covered it
     uint64_t sfence;                   // touch_lock: the submission recording when it went on the early list
     uint8_t shist;                     // gen_lock: one bit per shadow sync of the last 8, set when the CPU had written it
@@ -206,6 +204,8 @@ extern int nspend;
 int spend_next(int i, uint64_t a, uint64_t b);   // shadow_lock: the first from i on that overlaps [a, b); nspend: none
 extern PlatMutex touch_lock;             // innermost: after shadow_lock (vk_mem_shadow.c)
 extern PlatCond touch_cv;
+int touch_waker(void);                   // touch_lock held, work for the early thread added: 1 when it is to be woken, by
+void touch_signal(int waker);            // touch_signal once touch_lock is free (vk_mem_shadow.c, MKW_TOUCH_WAKE)
 extern uint64_t s_part, s_wb_bytes;      // shadow_lock (s_part also under touch_lock when it changes)
 extern int32_t n_mbase;                  // shadow_lock (read without it): pending writes with a merge base
 extern int n_want;                       // shadow_lock: this part's merge ranges without a base
