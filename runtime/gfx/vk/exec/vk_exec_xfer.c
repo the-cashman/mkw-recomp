@@ -318,7 +318,7 @@ static void signal_event(VkExec *ex, const p_signal_event *p) {
     EventWrite *e = malloc(sizeof *e);
     if (!e) rt_fatal("vk: out of memory");
     *e = (EventWrite){p->val, p->mode, p->value};
-    vk_completion_add_game(ex->fence, event_cb, e);
+    vk_completion_ent((VkCompletionEnt){ex->fence, event_cb, e, VK_DUE_PASS});
 }
 
 static void report_counter(VkExec *ex, const p_report_counter *p) {
@@ -351,7 +351,7 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
             r->g->refs++;
             if (r->ts > r->g->last) r->g->last = r->ts;
         }
-        vk_completion_add_game(ex->fence, counter_cb, r);
+        vk_completion_ent((VkCompletionEnt){ex->fence, counter_cb, r, VK_DUE_PASS});
     }
     pending[pending_head++ % PENDING] = (typeof(pending[0])){p->addr, ex->fence, samples};
     plat_mutex_unlock(&pending_lock);

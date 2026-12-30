@@ -3,6 +3,8 @@
 - game_reached moves gdone to a value whose game side effects ran, never back, and past the game's empty submissions
   right after it, which have no work of their own; not past one with work, nor past the newest submitted value.
 - run_due runs a queue's side effects in order up to a value and leaves the later ones.
+- with MKW_WB_JOIN the write-back lists of a submission run together where the first of them stands: past reports and events, not
+  past another entry of the game's (one that writes its memory), not into another submission's; each entry once.
 
 Usage: uv run pytest tests/runtime/gfx/vk/device/test_vk_fence_cut.py
 """
@@ -24,7 +26,15 @@ HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } Pending;
+typedef struct { uint64_t fence; void (*fn)(void *); void *arg; int kind; } Pending;
+enum { VK_DUE_GAME = 1, VK_DUE_PASS, VK_DUE_WB };
+static int rt_knob(const char *name, const char *def) { (void)name; return atoi(getenv("JOIN") ? getenv("JOIN") : def); }
+#define RT_KNOB_ON(m) ((m) == 1)
+static void vk_exec_written_all(void **w, int n) {
+    printf("[");
+    for (int i = 0; i < n; i++) printf("%s%s", i ? " " : "", (const char *)w[i]);
+    printf("] ");
+}
 typedef struct { Pending *q; int head, n, cap; } PendQ;
 #define CUTS 8
 static uint64_t done, gdone, issued, gempty[CUTS];
@@ -50,8 +60,17 @@ int main(int argc, char **argv) {
         for (int i = 5; i < argc; i++) { uint64_t f = strtoull(argv[i], 0, 0); gempty[f % CUTS] = f; }
         game_reached(strtoull(argv[4], 0, 0));
         printf("%llu\n", (unsigned long long)gdone);
+    } else if (!strcmp(argv[1], "join")) {   // entries "<fence><g|p|w><name>"
+        Pending p[16];
+        int n = 0;
+        for (int i = 2; i < argc; i++, n++)
+            p[n] = (Pending){(uint64_t)(argv[i][0] - '0'), say, argv[i] + 2,
+                             argv[i][1] == 'w' ? VK_DUE_WB : argv[i][1] == 'p' ? VK_DUE_PASS : VK_DUE_GAME};
+        PendQ q = {p, 0, n, n};
+        run_due(&q, 5);
+        printf("left %d\n", q.n);
     } else {
-        Pending p[] = {{5, say, "a"}, {5, say, "b"}, {6, say, "c"}, {7, say, "d"}};
+        Pending p[] = {{5, say, "a", 0}, {5, say, "b", 0}, {6, say, "c", 0}, {7, say, "d", 0}};
         PendQ q = {p, 0, 4, 4};
         run_due(&q, 6);
         printf("left %d\n", q.n);
@@ -65,8 +84,11 @@ int main(int argc, char **argv) {
 @pytest.fixture(scope="module")
 def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
     cuts = {
-        "due.inc": srccut.function(SOURCE, "static int due(") + "\n" + srccut.function(SOURCE, "static void run_due("),
-        "reached.inc": srccut.function(SOURCE, "static void game_reached("),
+        "due.inc": "#define JOIN_MAX 32\n"
+        + "\n".join(srccut.function(SOURCE, f) for f in ("static int due(", "static int gather(", "static void run_due(")),
+        "reached.inc": srccut.function(SOURCE, "static uint64_t with_empty(uint64_t v) {")
+        + "\n"
+        + srccut.function(SOURCE, "static void game_reached("),
     }
     return srccut.build(tmp_path_factory.mktemp("fence_cut"), HARNESS, cuts, flags=("-std=gnu11", "-Wall", "-Werror"))
 
@@ -89,3 +111,23 @@ def test_reached(exe: Path, args: tuple[str, ...], line: str) -> None:
 
 def test_due_in_order(exe: Path) -> None:
     assert srccut.run(exe, "due").stdout.splitlines() == ["a b c left 1"]
+
+
+@pytest.mark.parametrize(
+    ("entries", "line"),
+    [
+        ("5wA 5px 5wB 5py 5wC", "[A B C] x y left 0"),
+        ("5px 5wA 5wB", "x [A B] left 0"),
+        ("5wA 5gm 5wB 5wC", "A m [B C] left 0"),  # m writes the game's memory: nothing goes ahead of it
+        ("4wA 5wB 5wC", "A [B C] left 0"),
+        ("5wA 6wB", "A left 1"),
+        ("5wA", "A left 0"),
+    ],
+)
+def test_write_backs_of_a_submission_together(
+    exe: Path, monkeypatch: pytest.MonkeyPatch, entries: str, line: str
+) -> None:
+    monkeypatch.setenv("JOIN", "1")
+    assert srccut.run(exe, "join", *entries.split()).stdout.splitlines() == [line]
+    monkeypatch.setenv("JOIN", "0")  # one by one, as they stand
+    assert "[" not in srccut.run(exe, "join", *entries.split()).stdout

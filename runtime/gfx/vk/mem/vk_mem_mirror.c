@@ -517,7 +517,14 @@ void vk_mem_mirror_queries(uint64_t *pre, uint64_t *sync) {
 void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size) {
     PoolRec *r = sp->pool;
     took_lo = took_hi = 0;
-    if (!r || r->mstate != MS_ON || sp->buffer != r->mbuf || !size) return;
+    if (!r || r->mstate != MS_ON || sp->buffer != r->mbuf || !size) {
+        if (r && r->smap && size) {
+            uint64_t f = vk_exec_recording_fence();
+            for (uint64_t c = __atomic_load_n(&r->direct, __ATOMIC_RELAXED); c < f;)
+                if (__atomic_compare_exchange_n(&r->direct, &c, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+        }
+        return;
+    }
     plat_mutex_lock(&use_lock);
     range_add(&wbl, &nwbl, &cwbl, r, sp->offset, size);
     if (merged(r)) mmerge_note(r, sp->offset, size), took_lo = r->import_lo + sp->offset, took_hi = took_lo + size;

@@ -9,7 +9,8 @@
 #include "vk_rec.h"
 #include "platform/platform.h"
 
-// MKW_REPLAY_CORE (default 1 with 6 physical cores or more and SMT, else 0; "ab" switches it with the A/B blocks): the
+// MKW_REPLAY_CORE (default 1 with 6 physical cores or more and SMT, but 0 on Linux with 8 or more on one L3, else 0; "ab"
+// switches it with the A/B blocks): the
 // replay thread alone on the last physical core (one of its logical processors, the sibling left idle) and every other
 // thread off that core. Hookshot measured the replay ~1.7x slower sharing a core with the game's threads; the
 // replay's recording is on the race frame's critical path (frame-carrera). rc-ab1..4
@@ -88,8 +89,23 @@ static void helpers_place(uint64_t mask) {
 // was to help while the chunk threads waited for both: with four players "vk usnap" began 0.9 ms after it was asked,
 // 0.01 once it ran with the frame's threads, and the first chunk went out 0.9 ms earlier; the frame took 1.8 ms
 // less (MKW_AB and its inverted twin, twice each; Ryzen 5 5600X, 27/12/2026).
+// MKW_LOCK_SPIN (default 0; "ab"; Linux): the threads that record (chunks, replay, walk, snapshot) spin LOCK_SPIN_US on a taken
+// lock before they sleep. In the slowest tenth of the first chunks (24-kart Grand Prix, guest-p8 and p7, 30/12/2026) the thread
+// slept ~7 times on a lock another chunk thread gave back after ~14 us, and then waited 0.38 ms for a processor, its own being
+// taken: 0.53 of 1.36 ms off the processor, against 0.06 of 0.73 in the others.
+#define LOCK_SPIN_US 20
+static void patience(void) {
+    static int mode = -1;
+    static _Thread_local int at;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (m < 0) __atomic_store_n(&mode, m = rt_knob("LOCK_SPIN", "0"), __ATOMIC_RELAXED);
+    int on = RT_KNOB_ON(m);
+    if (on != at) plat_lock_patience(on ? LOCK_SPIN_US : 0), at = on;
+}
+
 static uint64_t frame_mask, replay_mask;   // while the replay thread has a processor of its own, else 0
 void vk_place_helper(void) {
+    patience();
     static int mode = -1;
     static _Thread_local uint64_t at;
     if (mode < 0) mode = rt_knob("HELPERS_APART", "1");
@@ -168,6 +184,43 @@ static int frame_prio(uint64_t all) {
     return on;
 }
 
+// MKW_SLICE (default 0; 1; "ab"; Linux 6.12 or later): the process's threads with a scheduler slice of SLICE_US, the
+// chunk threads with the system's own (2.8 ms on 16 processors), so a thread that wakes on a chunk thread's processor
+// does not wait for the chunk thread's slice to end. In 5 s of a 24-kart Grand Prix (guest-p3, Ryzen 7 with 8 cores,
+// 30/12/2026) threads of the frame waited 1 to 3 ms for a processor about 125 times, most of them behind a chunk thread.
+// MKW_SLICE_CHUNKS (default 0; 1; "ab"; with MKW_SLICE): the chunk threads with the short slice too.
+// Off: no gain. Frame +0.01 ms +-0.42 (p95 +0.09 +-1.00), with the chunk threads too +0.23 +-0.42 more (A/B in blocks
+// of 2 s, 60 s of a 24-kart Grand Prix at 240 fps asked, 30/12/2026, chain-slice). Whether those waits got shorter was
+// not measured.
+#define SLICE_US 300
+static uint32_t slice_gen, slice_chunk;   // counts the changes; the chunk threads' slice, 0: the system's own
+static void slices(void) {
+    static int mode = -1, cmode, on, con;
+    if (mode < 0) {
+        mode = rt_knob("SLICE", "0"), cmode = rt_knob("SLICE_CHUNKS", "0");
+        if (mode)
+            rt_log("vk: a scheduler slice of %d us for the process's threads%s, %s the chunk threads%s (MKW_SLICE)", SLICE_US,
+                   mode >= 2 ? " by blocks" : "", cmode ? "with" : "without", cmode >= 2 ? " by blocks" : "");
+    }
+    int want = RT_KNOB_ON(mode), cwant = want && RT_KNOB_ON(cmode);
+    if (want == on && cwant == con) return;
+    if (want != on && !plat_process_slice(want ? SLICE_US : 0)) {
+        static int told;
+        if (!told++) rt_log("vk: the system did not take a scheduler slice for every thread (MKW_SLICE)");
+    }
+    on = want, con = cwant;
+    __atomic_store_n(&slice_chunk, cwant ? SLICE_US : 0, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&slice_gen, 1, __ATOMIC_RELEASE);   // after the walk above, which gave the chunk threads its slice
+}
+
+// Before each job of a chunk thread: its slice, when it changed.
+void vk_place_chunk(void) {
+    patience();
+    static _Thread_local uint32_t at;
+    uint32_t g = __atomic_load_n(&slice_gen, __ATOMIC_ACQUIRE);
+    if (g != at) plat_thread_slice(__atomic_load_n(&slice_chunk, __ATOMIC_RELAXED)), at = g;
+}
+
 void vk_replay_place(void) {
     static int mode = -1, fmode = 0, smode = 0, lmode = 0, lsib = 1, applied = 0, placed = 0, c = -1, nchunk = -1;
     static int cmode = 0, cplaced = 0, tick = 0, pmode = 0;
@@ -176,6 +229,14 @@ void vk_replay_place(void) {
         int cores = plat_cpu_cores(&all, &first);
         fast = plat_cpu_fast() & all;
         int def = cores >= 6 && __builtin_popcountll(all) > cores;
+#if defined(__linux__)
+        // 8 cores or more on one L3: the chunk threads record there (MKW_REPLAY_PAR, five of them), the replay thread mostly
+        // waits for them, and the core it kept to itself was the one they and the game's threads lacked: they shared
+        // theirs in 69 % of the samples. Given back, the mean frame is the same (-0.03 ms +-0.19, -0.05 +-0.08) and the
+        // slow ones are shorter: p95 -0.25 ms (0.06 to 0.51) on Moo Moo Meadows, frames over 8.33 ms 9.2 -> 6.2 %, p95
+        // -0.21 (0.07 to 0.28) on Rainbow Road (24 karts, 1 s blocks, Ryzen 7 5700X3D, RX 7900 XT, 30/12/2026).
+        if (cores >= 8 && plat_cpu_l3_of(0) == all && !(fast && fast != all)) def = 0;   // (not a hybrid CPU: fc-gc2 below)
+#endif
 #if defined(_WIN32)
         if (fast && fast != all) def = 0;   // a hybrid CPU (#1125)
         // 6C/12T Windows (Ryzen 5 5600, 2P 1080p in-run A/B p6-ab-rcore): taking 1 of 6 physical cores leaves 5 cores
@@ -251,6 +312,12 @@ void vk_replay_place(void) {
         }
     }
     int up = frame_prio(all);
+    slices();
+    patience();
+    // MKW_COND_QUIET (default 0; "ab"; Linux): a signal nobody waits for makes no system call, in the whole runtime
+    static int quiet = -1, qon;
+    if (quiet < 0) quiet = rt_knob("COND_QUIET", "0");
+    if (RT_KNOB_ON(quiet) != qon) plat_cond_quiet(qon = RT_KNOB_ON(quiet));
     int on = RT_KNOB_ON(mode), fon = fmode ? RT_KNOB_ON(fmode) : 0, son = smode ? RT_KNOB_ON(smode) : 0,
         lon = on && lmode && RT_KNOB_ON(lmode), con = cmode ? RT_KNOB_ON(cmode) : 0,
         pon = on && pmode && RT_KNOB_ON(pmode),
