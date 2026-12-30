@@ -35,3 +35,4 @@ Tests of [`runtime/gfx/vk/mem/`](../../../../../runtime/gfx/vk/mem/), mirrored f
 | `test_vk_usnap_collect.py` | The ranges a submission's bindings leave in the snapshot's list (runtime/gfx/vk/mem/vk_usnap.c collect_add), cut from the source and fed scripted bindings: |
 | `test_vk_usnap_drop.py` | A GPU write into the snapshot of uniforms whose position the walk stamped ahead (runtime/gfx/vk/mem/vk_usnap.c vk_usnap_drop_pos and drop_apply, MKW_PLAN_DROP, #1294): recording that write still changes the generation, or a draw after it with the bindings of the one before would keep the copy's old data. |
 | `test_vk_usnap_take.py` | The submit-time take of runtime/gfx/vk/mem/vk_usnap_take.c (MKW_USNAP_AT_SUBMIT), cut from the real source over a scripted guest memory and submissions whose handles name their uniform ranges: |
+| `test_vk_wb_par.py` | The write-back pool (runtime/gfx/vk/mem/vk_wb_par.c), the whole file on real threads with pthread locks: |

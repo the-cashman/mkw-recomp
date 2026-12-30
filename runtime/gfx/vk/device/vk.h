@@ -428,8 +428,9 @@ void vk_mem_gpu_pending(uint64_t addr, uint64_t size);
 void vk_gpu_written(uint64_t addr, uint64_t size);
 // MKW_WB_PAR (vk_wb_par.c): fn(ctx, i) for i in [0, n) on the caller and a pool; serial when off or nested
 void vk_wb_par(int n, void (*fn)(void *, int), void *ctx);
+void vk_wb_par_nest(int n, void (*fn)(void *, int), void *ctx);   // its items may call vk_wb_par in their turn
 int vk_wb_par_threads(void);   // threads besides the caller (0: off)
-int vk_wb_par_inside(void);    // 1 on a thread running a vk_wb_par item
+int vk_wb_par_inside(void);    // 1 on a thread running a vk_wb_par item, where another vk_wb_par is serial
 uint64_t vk_merge_back_probe(int runs, int cw, uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base,
                              uint64_t *gpu);   // --probe-merge: one write-back by either implementation (vk_mem_merge.c)
 int vk_mem_mirror_probe(uint64_t addr);   // --probe-vkexec: the pool at addr gets its mirror as on a first buffer use;
@@ -931,7 +932,11 @@ void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg);
 void vk_completion_add_game(uint64_t fence, void (*fn)(void *), void *arg);
 // MKW_REPLAY_PAR: while a list is set on a thread, its vk_completion_add calls go to the list instead, so the chunks
 // recorded on several threads hand their callbacks to the queue in op order (the caller adds each entry afterwards).
+// game: 0 not the game's; else one of these. MKW_WB_JOIN (vk_sync.c run_due) runs the VK_DUE_WB of a submission together, where the
+// first of them stands, past VK_DUE_PASS ones (a report, an event) but not past any other.
+enum { VK_DUE_GAME = 1, VK_DUE_PASS, VK_DUE_WB };
 typedef struct { uint64_t fence; void (*fn)(void *); void *arg; int game; } VkCompletionEnt;
+void vk_exec_written_all(void **w, int n);   // vk_exec_cb.c: the args of a submission's VK_DUE_WB entries, as one job
 typedef struct { VkCompletionEnt *e; int n, cap; } VkCompletionList;
 void vk_completion_ent(VkCompletionEnt e);
 void vk_completion_defer(VkCompletionList *l);   // NULL: add at once again

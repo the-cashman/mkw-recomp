@@ -876,6 +876,7 @@ static const CfgRow rows[] = {
     K("WALK_TEX"),     // vk_exec_par.c: that thread brings targets that have an image up to date itself
     K("WB_BATCH"),
     K("WB_CENSUS"),
+    K("WB_JOIN"),   // vk_sync.c: a submission's write-backs as one parallel job
     K("WB_ORDER"),
     K("WB_PAR"),
     K("WHEEL_FEEL_LOG"),   // input/kart_feel.c: the road feel's raw values four times a second, for tuning

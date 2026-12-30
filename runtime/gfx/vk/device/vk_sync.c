@@ -29,7 +29,7 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } Pending;
+typedef struct { uint64_t fence; void (*fn)(void *); void *arg; int kind; } Pending;   // kind: VkCompletionEnt.game
 typedef struct { VkCommandBuffer cb; uint64_t fence; } CmdSlot;   // reusable once the timeline reached fence
 
 static PlatMutex start_lock = PLAT_MUTEX_INIT;
@@ -298,17 +298,40 @@ uint64_t vk_sync_cut_rest_ns(void) { return cut_running ? cut_rest_ns : 0; }
 
 static int due(const PendQ *q, uint64_t reached) { return q->n && q->q[q->head].fence <= reached; }
 
+// MKW_WB_JOIN (default 0; "ab"): a submission recorded in chunks has a list of written ranges for each thread that recorded it, and
+// their write-backs ran one list after the other, each until its slowest range was done: 4 to 5 jobs of ~0.23 ms a frame
+// of a 24-kart Grand Prix, with the game waiting (chain-u1, 30/12/2026). Now they are one job (vk_exec_cb.c). A list is only
+// ever run earlier than it stood, and not past an entry that writes the game's memory itself (a uniform update after the cut).
+#define JOIN_MAX 32
+static int gather(PendQ *q, const Pending *first, void **arg) {   // st_lock held; q->head: the entry after first
+    int n = 0;
+    arg[n++] = first->arg;
+    for (int i = q->head; i < q->head + q->n && n < JOIN_MAX && q->q[i].fence == first->fence; i++) {
+        if (q->q[i].fn && q->q[i].kind == VK_DUE_WB) arg[n++] = q->q[i].arg, q->q[i].fn = NULL;
+        else if (q->q[i].fn && q->q[i].kind != VK_DUE_PASS) break;
+    }
+    return n;
+}
+
 static void run_due(PendQ *q, uint64_t reached) {   // st_lock held, left for each callback; completion thread
+    static int join = -1;
+    if (join < 0) join = rt_knob("WB_JOIN", "0");
     while (due(q, reached)) {
         Pending p = q->q[q->head++];
         q->n--;
+        if (!p.fn) continue;   // gathered
+        void *all[JOIN_MAX];
+        int n = p.kind == VK_DUE_WB && RT_KNOB_ON(join) ? gather(q, &p, all) : 1;
         plat_mutex_unlock(&st_lock);
         __atomic_store_n(&comp_cb_fn, p.fn, __ATOMIC_RELAXED);
         __atomic_store_n(&comp_cb_since, (int64_t)kern_now_ns(), __ATOMIC_RELAXED);
         if (vk_tl_on() > 0) {
             uint64_t t0 = kern_now_ns();
-            p.fn(p.arg);
+            if (n > 1) vk_exec_written_all(all, n);
+            else p.fn(p.arg);
             cb_note(p.fn, kern_now_ns() - t0);
+        } else if (n > 1) {
+            vk_exec_written_all(all, n);
         } else {
             p.fn(p.arg);
         }
@@ -970,7 +993,7 @@ void vk_completion_ent(VkCompletionEnt e) {
         return;
     }
     plat_mutex_lock(&st_lock);
-    pend_add(e.game ? &gqueue : &queue, (Pending){e.fence, e.fn, e.arg});
+    pend_add(e.game ? &gqueue : &queue, (Pending){e.fence, e.fn, e.arg, e.game});
     // The completion thread sleeps only while nothing is issued beyond done: a callback for a later value (the replay's,
     // for the submission it records: counter reports, freed resources) becomes due through the submit, which wakes it.
     if (e.fence <= done) plat_cond_broadcast(&cv_work);
