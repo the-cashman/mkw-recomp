@@ -35,6 +35,8 @@ typedef struct { uint8_t v[KEPT]; } Choices;
 static const struct { const char *name; uint8_t at; } kept[KEPT] = {
     {"smart", 0}, {"accel", 2}, {"tilt", 1}, {"given", 7}};   // the file's names; the byte of the player's 8
 
+static int self_drive(void) { return rt_knob("SELF_DRIVE", "0") == 1; }   // a K row has no default for cfg_bool to read
+
 static Choices store[PLAYERS];
 static int stored[PLAYERS];
 static uint64_t orig_view, orig_parts, orig_title;
@@ -128,7 +130,7 @@ static void host_title_start(Cpu *c) {
     uint64_t arg[8];
     memcpy(arg, c->x, sizeof arg);
     uint8_t *all = game_bytes();
-    if (all && (bench_on() || cfg_bool("MKW_SELF_DRIVE"))) {   // the benchmark's kart: nothing of its run is saved (fs_host.c)
+    if (all && (bench_on() || self_drive())) {   // the benchmark's kart: nothing of its run is saved (fs_host.c)
         int32_t player = 0;
         const Choices was = read_choices(all, 0);
         rt_call(c, rt_main_addr(v->players_set[0]), 2, (uint64_t)1, (uint64_t)(uintptr_t)&player);
@@ -167,7 +169,7 @@ static int slot_holds(uint64_t slot_off, uint64_t fn_off) {
 // After race_scene_init (both take the title menu's start: this one calls that one) and before hostfn_seal
 void keep_players_init(void) {
     const int keep = cfg_bool("MKW_KEEP_PLAYERS");
-    if (!keep && !bench_on() && !cfg_bool("MKW_SELF_DRIVE")) return;
+    if (!keep && !bench_on() && !self_drive()) return;
     const RtVersion *v = rt_version();
     uint64_t title = 0;
     for (int k = 0; k < RT_RACE_EVENTS && v->race_events[k].name_slot; k++)
