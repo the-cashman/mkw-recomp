@@ -40,3 +40,29 @@ fps from 30 game fps. With a 4x engine, 20 game fps produces at most 80 displaye
 Display refresh and available swapchain slots can lower these rates further. On fixed-refresh screens where the output
 does not divide the refresh evenly (for example 120 fps at 144 Hz), the menu warns about uneven motion.
 Frame generation adds latency and can smear fast motion. This option is an output target, not a measured GPU preset.
+
+## Around the game's fence: what was measured
+
+The game waits in every frame for the fence of the frame before, then builds the next one. Measured on 30/12/2026 in 24-kart Grand
+Prix races at 4K with FSR 4 (RX 7900 XT, 8 cores, Linux): both sides within one run, 240 fps asked, difference of the mean frame time
+with its 95 % interval.
+
+| Switch | Default | What it does | Frame, ms |
+|--------|---------|--------------|-----------|
+| `MKW_FENCE_CUT` | 0 | the game goes on before the upscaler and the HUD | -2.16 ±0.41 (`Race_MooMooFarm_A_00`), -1.33 ±0.77 (`Race_Cinema_A_00`) |
+| `MKW_WB_JOIN` and `MKW_MMERGE_MAP` | 1 | the write-backs after the cut as one job, and only of the pages that changed | -0.23 ±0.18 (`Race_MooMooFarm_A_00`), -0.13 ±0.10 (`Race_Rainbow_A_00`) |
+| `MKW_LOCK_SPIN` | 0 | recording threads spin 20 us on a taken lock before they sleep | +0.03 ±0.07 |
+| `MKW_COND_QUIET` | 0 | a signal nobody waits for makes no system call | not measured on its own |
+| `MKW_RELEASE_FIRST` | 0 | the game's waits end before a submission's pools are freed | +0.06 ±0.46, coarse |
+| `MKW_WAKE_AHEAD` | 0 | the game's thread wakes before the write-backs are done | +0.04 ±0.66, coarse |
+| `MKW_GPU_POLL` | 0 | the completion thread polls instead of sleeping | -0.07 ±0.38, coarse |
+| `MKW_ACQUIRE_CUT` | 0 | the image acquire ends at the cut too | +0.16 ±0.37, coarse |
+| `MKW_SLICE` | 0 | a short scheduler slice for the frame's threads | +0.01 ±0.42, coarse |
+
+"Coarse": blocks of 2 s. They cannot show less than about 0.4 ms, so a small gain is not ruled out there: `MKW_MMERGE_MAP` read
++0.04 ±0.38 that way and proved its gain in blocks of 0.5 s (`MKW_AB=0.5`), which are about four times finer.
+
+What limits the frame, on `Race_MooMooFarm_A_00` without a frame cap and before the table's second row: the graphics queue was busy for
+7.0 of 7.7 ms, so work on the CPU can take at most 0.7 ms off that average, those 0.23 included. Slow frames have more room. In the slowest tenth the recording takes 5.9 ms instead
+of 3.9 (with a profiler running); its threads then sleep on each other's locks for 2.5 ms in all, but shorter lock waits did not make
+the frame faster (`MKW_LOCK_SPIN`). `MKW_LOCK_PROF=1` with `MKW_LOCK_LOG=<file>` names those locks; that is still to be done.
