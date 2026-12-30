@@ -809,9 +809,28 @@ static void ev_note_submit(uint64_t f) {
     plat_mutex_unlock(&ev_lock);
 }
 
+// MKW_FENCE_EARLY: the game was told the submit that signals e is done; the GPU's signal reaches memory at its fence, so
+// a read of it, or the CPU's own write to it, waits for that. Nothing waits for a submit the game has not waited for.
+static void ev_early(const ev_t *e) {
+    if (!__atomic_load_n(&mem_fence_early, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&ev_lock);
+    uint32_t k = ev_slot(e->val);
+    uint64_t f = ev_fence[k].val == e->val ? ev_fence[k].fence : 0;
+    plat_mutex_unlock(&ev_lock);
+    const GfxBackend *b = gfx_backend();
+    if (!f || f > __atomic_load_n(&mem_early_rel, __ATOMIC_ACQUIRE) || b->fence_done() >= f) return;
+    NVN_BLOCKING();
+    b->fence_wait(f, 500000000ull);
+    static uint64_t n;
+    uint64_t w = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (w <= 4 || w % 600 == 0)
+        rt_log("nvn: %llu event reads or CPU signals waited for the GPU of a fence released early (MKW_FENCE_EARLY)", (unsigned long long)w);
+}
+
 // uint32_t nvnEventGetValue(const NVNevent *e)
 NVN_API(nvnEventGetValue) {
     const ev_t *e = arg_p(c, 0);
+    ev_early(e);
     static int wait = -1;
     if (__builtin_expect(wait < 0, 0)) {
         wait = rt_knob("EVENT_WAIT", "0");
@@ -845,6 +864,7 @@ NVN_API(nvnEventGetValue) {
 // void nvnEventSignal(NVNevent *e, NVNeventSignalMode mode, uint32_t value)
 NVN_API(nvnEventSignal) {
     const ev_t *e = arg_p(c, 0);
+    ev_early(e);
     uint32_t v = (uint32_t)arg_x(c, 2);
     if ((uint32_t)arg_x(c, 1) == NVN_EVENT_SIGNAL_MODE_ADD) *e->val += v;
     else *e->val = v;
@@ -954,6 +974,9 @@ NVN_API(nvnQueueSubmitCommands) {
             f = gfx_backend()->submit(hs, n);
         }
         early_watch_submit(f);
+        static uint64_t episode;   // the fence of the held submission that gets the episode's whole stream
+        if (held && nvn_qorder_opened) episode = f;
+        else if (held) mem_early_alias(f, episode);   // its writes are that one's, a part of it (MKW_EARLY_PART)
         simtrace("sub", f, (uint64_t)n, (uint64_t)held);   // MKW_SIMTRACE: in queue order, under the submit lock
         plat_mutex_unlock(&submit_lock);
         if (hs != local) free(hs);

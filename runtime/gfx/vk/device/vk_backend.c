@@ -1192,6 +1192,21 @@ static void vk_be_cpu_synced(uint64_t fence) {
     vk_texture_write_back_small(fence);
 }
 
+// MKW_FENCE_EARLY: value recorded and handed to the GPU. The targets that go back to their storage at a fence wait (the
+// game reads them there with plain loads, nothing watches them) are waited for in full.
+static int vk_be_fence_wait_issued(uint64_t value, uint64_t timeout_ns) {
+    if (!vk_sync_issued_wait(value, timeout_ns)) return 0;
+    if (!vk_texture_small_dirty()) return 1;
+    uint64_t f = vk_texture_small_fence(value);
+    if (f <= vk_sync_game_done()) return 1;
+    static uint64_t n;
+    uint64_t k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k <= 4 || k % 600 == 0)
+        rt_log("vk: %llu early fence waits went on to the GPU's end for a small or pitch target the CPU may read "
+               "(MKW_FENCE_EARLY)", (unsigned long long)k);
+    return vk_sync_game_wait(f, timeout_ns);
+}
+
 const GfxBackend gfx_vulkan_backend = {
     .name = "vulkan",
     .pool_init = vk_be_pool_init,
@@ -1209,7 +1224,7 @@ const GfxBackend gfx_vulkan_backend = {
     .frame_wait = vk_sync_fence_wait,
     .frame_done = vk_sync_fence_done,
     .fence_queued = vk_sync_fence_queued,
-    .fence_wait_issued = vk_sync_issued_wait,
+    .fence_wait_issued = vk_be_fence_wait_issued,
     .present = vk_be_present,
     .finish = vk_be_finish,
     .read_texels = vk_be_read_texels,

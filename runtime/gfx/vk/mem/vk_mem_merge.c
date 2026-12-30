@@ -219,6 +219,17 @@ static inline void run_add(RunOut *o, uint64_t a, uint64_t b) {
     o->re = b;
 }
 
+// The runs of the bytes m names (a bit each) from offset x on.
+static inline void runs_add(RunOut *o, uint64_t x, uint64_t m) {
+    while (m) {
+        unsigned a = (unsigned)__builtin_ctzll(m);
+        uint64_t rest = ~(m >> a);   // a < 64; zero only when every bit from 0 on is set
+        unsigned len = rest ? (unsigned)__builtin_ctzll(rest) : 64;
+        run_add(o, x + a, x + a + len);
+        m = a + len >= 64 ? 0 : m & ~0ull << (a + len);
+    }
+}
+
 // The same write-back as merge_back_bytes, guest page by guest page: a page equal to its base is one memcmp; in one
 // that is not, a mask of the bytes the GPU changed per 64-byte block (and, with cw, of those where guest memory is still
 // at the base, read once for the rest of the page) gives the runs to copy, gathered across blocks and pages into one
@@ -247,7 +258,11 @@ static void merge_back_runs(uint64_t addr, uint64_t size, const uint8_t *s, cons
         }
         if (!memcmp(s + i, b + i, pend - i)) { i = pend; continue; }
         uint64_t gx = pend;   // guest memory read from gx (none yet)
+        // MKW_FENCE_EARLY: a page the next submission's watch may be on takes its bytes in one go (mem_early_put)
+        uint64_t mk[64];
+        int put = __atomic_load_n(&mem_fence_early, __ATOMIC_ACQUIRE);
         for (uint64_t x = i; x < pend; x += 64) {
+            if (put) mk[(x - i) / 64] = 0;
             uint64_t n = pend - x < 64 ? pend - x : 64;
             uint64_t m = ne_mask(s + x, b + x, n);
             if (!m) continue;
@@ -257,13 +272,14 @@ static void merge_back_runs(uint64_t addr, uint64_t size, const uint8_t *s, cons
                 if (gx == pend) gx = x, mem_copy_out(g, addr + x, pend - x);
                 m &= ~ne_mask(g + (x - gx), b + x, n);   // the CPU's bytes stay
             }
-            while (m) {
-                unsigned a = (unsigned)__builtin_ctzll(m);
-                uint64_t rest = ~(m >> a);   // a < 64; zero only when every bit from 0 on is set
-                unsigned len = rest ? (unsigned)__builtin_ctzll(rest) : 64;
-                run_add(&o, x + a, x + a + len);
-                m = a + len >= 64 ? 0 : m & ~0ull << (a + len);
-            }
+            if (put) mk[(x - i) / 64] = m;
+            else runs_add(&o, x, m);
+        }
+        if (put) {
+            if (mem_early_put(addr + i, s + i, pend - i, mk))
+                for (uint64_t x = i; x < pend; x += 64) o.copied += (uint64_t)__builtin_popcountll(mk[(x - i) / 64]);
+            else
+                for (uint64_t x = i; x < pend; x += 64) runs_add(&o, x, mk[(x - i) / 64]);
         }
         i = pend;
     }
@@ -316,6 +332,10 @@ uint64_t merge_back(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_
     else if (RT_KNOB_ON(simd)) merge_back_runs(addr, size, s, base, lazy, cpu_wins(), &st);
     else merge_back_bytes(addr, size, s, base, lazy, cpu_wins(), &st);
     if (wbc_on > 0) wbc_note(addr, size, st.lo, st.hi, st.gpu, st.gpu - st.copied, qpc() - t0);
+    if (mem_early_logging())   // MKW_EARLY_LOG
+        rt_log("elog wb %llu %#llx+%#llx changed %#llx-%#llx gpu %llu copied %llu", (unsigned long long)kern_now_ns(),
+               (unsigned long long)addr, (unsigned long long)size, (unsigned long long)(st.gpu ? st.lo : 0),
+               (unsigned long long)st.hi, (unsigned long long)st.gpu, (unsigned long long)st.copied);
     return st.copied;
 }
 
