@@ -16,6 +16,11 @@ Usage (Linux; clang, lld and compiler-rt of one version; a build is ~5 min of 16
       without --raw, with the profile merged before (build/tuned/{game,runtime}.profdata)
 Options: --march (native), --gen DIR (the generated C; made in build/tuned/c without it), --only game|runtime.
 Run the library with MKW_GAMELIB_HUGE=24: its hot code on 2 MiB pages.
+
+Train and build at the same path, or mount it so in a container: clang keeps a static function's counts under the full path
+of its source, and a build elsewhere drops them without a word. That is 1,004 of the runtime's 3,341 entries, much of the
+draw recording among them, and 182 of the library's, whose path is the generated C's (--gen, or build/tuned/c). Another way:
+"llvm-profdata merge -text", the path replaced, and merged again. At the same path the build is the same byte for byte.
 """
 
 from __future__ import annotations
