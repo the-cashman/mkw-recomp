@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "host.h"
 #include "vk.h"
 #include "vk_rec_diff.h"
@@ -53,7 +54,7 @@ static uint64_t now_ns(void) { return plat_now_ns(); }
 
 // ---- consumer
 
-static void exec_packet(uint32_t op, void *p);
+static void make_call(VkCommandBuffer cb, uint32_t op, void *p);
 
 // RADV writes command buffer memory (the IBs and the upload buffer) through a write-combined mapping, and x86 does not
 // order write-combined stores with ordinary ones: a release store of tail (a plain MOV) can reach the replay thread
@@ -95,7 +96,7 @@ static void rec_main(void *arg) {
         for (int k = 0; t != h; k++) {
             uint64_t w = ring[t % RING_WORDS];
             uint32_t op = (uint32_t)(w & 0xffff), n = (uint32_t)(w >> 32);
-            if (op != R_PAD) exec_packet(op, &ring[t % RING_WORDS + 1]);
+            if (op != R_PAD) make_call(rec_cb, op, &ring[t % RING_WORDS + 1]);
             t += n;
             if ((k & 63) == 63) publish_tail(t);
         }
@@ -121,7 +122,69 @@ static void wait_space(uint64_t need) {
     RS_.full_ns += now_ns() - t0;
 }
 
+// ---- MKW_REC_LOCAL: a chunk thread's packets, made into calls by itself
+
+// Recording a draw runs our code, then the driver's, and together they do not fit the first-level instruction cache: on
+// a Ryzen 7 5700X3D the chunk threads made 1.0 instructions a cycle, with nothing to run in 32 % of the cycles and 57-65
+// instruction cache misses per 1000 instructions in RADV. With the calls of some tens of draws in one go each side finds
+// its code there. It costs the copy into the packets, which must stay in the data caches: hence the small buffer.
+_Thread_local RecLocal rec_l;
+
+static void local_flush(void) {
+    RecLocal *l = &rec_l;
+    uint32_t n = l->n;
+    l->n = 0;
+    for (uint32_t t = 0; t < n;) {
+        uint64_t w = l->w[t];
+        make_call(l->cb, (uint32_t)(w & 0xffff), &l->w[t + 1]);
+        t += (uint32_t)(w >> 32);
+    }
+}
+
+static void *local_put(uint32_t op, size_t bytes) {
+    RecLocal *l = &rec_l;
+    uint64_t n = 1 + (bytes + 7) / 8;
+    if (l->n + n > l->cap) {
+        local_flush();
+        if (n > l->cap) {   // a packet larger than the buffer: room for this one from now on
+            if (n > RING_WORDS) rt_fatal("vk_rec: a packet of %llu bytes", (unsigned long long)bytes);
+            free(l->w);
+            l->cap = (uint32_t)n;
+            if (!(l->w = malloc(n * 8))) rt_fatal("vk: out of memory (a chunk's commands)");
+        }
+    }
+    uint64_t *w = &l->w[l->n];
+    *w = (uint64_t)op | n << 32;
+    l->n += (uint32_t)n;
+    return w + 1;
+}
+
+void rec_local_begin(VkCommandBuffer cb) {
+    static int mode = -1, kb;
+    if (mode < 0) {
+        kb = cfg_get("MKW_REC_LOCAL_KB") ? atoi(cfg_get("MKW_REC_LOCAL_KB")) : 0;
+        if (kb < 4 || kb > 4096) kb = 32;
+        __atomic_store_n(&mode, rt_knob("REC_LOCAL", "0"), __ATOMIC_RELEASE);
+    }
+    if (!RT_KNOB_ON(mode)) return;
+    if (!rec_l.w) {   // never freed: the chunk threads live for the run
+        rec_l.cap = (uint32_t)kb * 128;
+        if (!(rec_l.w = malloc((size_t)rec_l.cap * 8))) rt_fatal("vk: out of memory (a chunk's commands)");
+    }
+    rec_l.cb = cb, rec_l.n = 0;
+}
+
+void rec_local_sync(void) {
+    if (rec_l.cb) local_flush();
+}
+
+void rec_local_end(void) {
+    rec_local_sync();
+    rec_l.cb = NULL;
+}
+
 void *rec_put(uint32_t op, size_t bytes) {
+    if (rec_l.on) return local_put(op, bytes);
     uint64_t n = 1 + (bytes + 7) / 8, pos = put_h % RING_WORDS;
     if (n > RING_WORDS / 4) rt_fatal("vk_rec: a packet of %llu bytes", (unsigned long long)bytes);
     if (pos + n > RING_WORDS) {
@@ -142,6 +205,7 @@ void *rec_put(uint32_t op, size_t bytes) {
 }
 
 void rec_pub(void) {
+    if (rec_l.on) return;   // made when the buffer is full or the chunk ends
     if (rec_diff_on > 0) {
         uint64_t w = ring[last_pk];
         uint32_t op = (uint32_t)(w & 0xffff);
@@ -155,6 +219,7 @@ void rec_pub(void) {
 }
 
 void rec_drain(void) {
+    rec_local_sync();
     if (!rec_thread || __atomic_load_n(&tail, __ATOMIC_ACQUIRE) == put_h) return;
     uint64_t t0 = now_ns();
     __atomic_store_n(&head, put_h, __ATOMIC_RELEASE);
@@ -166,13 +231,17 @@ void rec_drain(void) {
 }
 
 int rec_suspend(void) {
-    int saved = rec_live;
+    int saved = rec_live | (rec_l.cb ? 2 : 0);
     rec_drain();
     rec_live = 0;
+    if (saved & 2) rec_l.held = rec_l.cb, rec_l.cb = NULL;
     return saved;
 }
 
-void rec_resume(int saved) { rec_live = saved; }
+void rec_resume(int saved) {
+    rec_live = saved & 1;
+    if (saved & 2) rec_l.cb = rec_l.held;
+}
 
 PlatThread *vk_rec_thread(void) { return __atomic_load_n(&rec_thread, __ATOMIC_ACQUIRE); }
 
@@ -217,7 +286,10 @@ void rec_stats_log(void) {
     memset(&RS_, 0, sizeof RS_);
 }
 
-void rec_fallback(void) { rec_drain(), RS_.fallbacks++, rec_cap_note_fallback(); }
+void rec_fallback(void) {
+    if (rec_l.on) local_flush();
+    else rec_drain(), RS_.fallbacks++, rec_cap_note_fallback();
+}
 uint64_t rec_put_pos(void) { return put_h; }
 const uint64_t *rec_ring_word(uint64_t pos) { return &ring[pos % RING_WORDS]; }
 #define put rec_put
@@ -336,8 +408,7 @@ FIXED(WriteTimestamp2, (VkCommandBuffer cb, VkPipelineStageFlags2 s, VkQueryPool
 
 // ---- the recorder's side
 
-static void exec_packet(uint32_t op, void *p) {
-    VkCommandBuffer cb = rec_cb;
+static void make_call(VkCommandBuffer cb, uint32_t op, void *p) {
     switch (op) {
 #define F(name, ...) case R_##name: { A_##name *a = p; vkCmd##name(cb, __VA_ARGS__); break; }
     F(BeginQuery, a->p, a->q, a->f)
