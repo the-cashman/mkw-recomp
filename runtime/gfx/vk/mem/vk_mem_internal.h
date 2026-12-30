@@ -52,6 +52,8 @@ typedef struct PoolRec {
     uint32_t acc_sub;                  // replay: the last submission that synced the mirror (mirror_sync)
     uint32_t acc_prev;                 // replay: the one that synced it before acc_sub, 0 none (the pre-snap's period)
     uint32_t wb_sub;                   // replay: the last submission that wrote mirror bytes back to guest memory
+    uint64_t direct;                   // atomic: the newest submission whose GPU work wrote the shadow itself, not through
+                                       // the mirror's merge (MKW_MMERGE_MAP)
     uint32_t mgen;                     // gen_lock: every page write stamped up to this generation is in the mirror
                                        // (or in a copy queued before its next use)
     uint64_t fl_lo, fl_hi;             // flush_lock: nvnMemoryPoolFlushMappedRange bytes not copied yet (fl_hi 0: none)
@@ -171,7 +173,9 @@ extern uint64_t merge_over;   // shadow_lock: bytes merge_in gave to the CPU ove
 uint64_t merge_in(PoolRec *r, uint64_t a, uint64_t b, uint8_t *const *bases, const uint64_t *blo, int n,
                   const uint8_t *src);
 typedef struct LazyBase LazyBase;   // vk_mem_lazy.c: a base standing on read-only guest pages
-uint64_t merge_back(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy);
+// mask: a bit per guest page from addr's, 0 where the GPU changed nothing (mmerge_map); NULL: not known
+uint64_t merge_back(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy, const uint64_t *mask);
+#define MAP_WORDS ((int)(((MERGE_MAX >> 12) + 64) / 64 + 1))   // of such a mask, for a range up to MERGE_MAX
 int lazy_base_on(void);                                                 // MKW_LAZY_BASE for a base taken now
 LazyBase *lazy_take(PoolRec *r, uint64_t lo, uint64_t hi);         // shadow_lock; NULL: copy it as before
 void lazy_materialize(LazyBase *b, uint64_t a, uint64_t e);        // [a, e) into its buffer before writing the base
@@ -218,6 +222,8 @@ void wback_reset(void);                  // shadow_lock held (vk_mem_shutdown)
 void take_base(int i);                   // shadow_lock held: spend[i]'s merge base, now (vk_mem_shadow.c)
 int vk_mem_mirror_took(uint64_t addr, uint64_t size);   // this thread's last vk_mem_gpu_wrote: a merged mirror's bytes
 int vk_mem_late_ready(uint64_t lo, uint64_t hi, uint64_t fence);   // takes shadow_lock
+int mmerge_map(const PoolRec *r, uint64_t addr, uint64_t size, uint64_t fence, uint64_t *mask, int words);
+extern int mmerge_map_check;   // MKW_MMERGE_MAP=check
 int mmerge_early_ranges(const uint64_t (**r)[2]);       // the guest ranges the last mmerge_early merged; replay thread
 
 // vk_mem_shadow.c parts that vk_mem_capture.c uses

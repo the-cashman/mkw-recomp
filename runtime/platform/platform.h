@@ -57,6 +57,12 @@ int plat_process_affinity(uint64_t mask);   // every thread of the process to th
 // efficiency cores keep that work while the frame's threads stay on the fast ones (vk_place.c vk_replay_place). Linux
 // only; on Windows it does nothing, and those threads stay where plat_process_affinity puts the process.
 void plat_thread_background(void);
+// How long a thread may run before the scheduler gives its processor to another that waits for it, in microseconds; 0: the
+// system's own. A thread with a shorter slice that wakes is let in before one with a longer slice has used its up, and
+// its share of the processor stays the same. Linux 6.12 and later; needs no privileges. 1 on success, 0 elsewhere.
+int plat_process_slice(uint32_t us);   // every thread of the process now; threads started later take their creator's.
+                                       // Background threads get the system's own
+int plat_thread_slice(uint32_t us);    // the calling thread
 
 // Interrupting a thread (kernel.c's asynchronous preemption). A thread makes its own handle; another thread stops it
 // wherever it runs, reads where it is, may send it elsewhere, and lets it go on. While it is stopped the caller must not
@@ -159,6 +165,11 @@ typedef struct { void *p; } PlatCond;
 #define PLAT_MUTEX_INIT {0}
 #define PLAT_COND_INIT {0}
 void plat_mutex_init(PlatMutex *m);
+// How long the calling thread spins on a lock another holds before it sleeps, in microseconds; 0: the default, a microsecond or
+// less. For a thread whose processor another takes the moment it sleeps. Linux; elsewhere it does nothing.
+void plat_lock_patience(uint32_t us);
+// Whether a signal or a broadcast nobody waits for makes no system call (1) or always does (0, as at the start). Linux.
+void plat_cond_quiet(int on);
 void plat_mutex_lock(PlatMutex *m);
 void plat_mutex_lock_from(PlatMutex *m, uintptr_t ra);   // ra: the caller MKW_LOCK_PROF names (plat_rmutex_lock's)
 int plat_mutex_trylock(PlatMutex *m);     // 1 when acquired

@@ -1395,6 +1395,7 @@ static void worker_main(void *arg) {
         }
         int want = __atomic_load_n(&thread_prio, __ATOMIC_RELAXED);
         if (want != prio) plat_thread_priority(want), prio = want;
+        vk_place_chunk();
         if (t <= __atomic_load_n(&P.threads_now, __ATOMIC_ACQUIRE)) take_chunks(t, seen);
     }
 }

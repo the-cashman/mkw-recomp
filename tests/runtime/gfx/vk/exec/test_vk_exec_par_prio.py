@@ -26,6 +26,7 @@ static void plat_mutex_unlock(int *l) { (void)l; }
 static void plat_cond_wait(int *c, int *l) { (void)c, (void)l, P.gen++; }
 static void plat_thread_affinity(void *t, uint64_t m) { (void)t, (void)m; }
 static void plat_thread_priority(int prio) { printf("priority %d\n", prio); }
+static void vk_place_chunk(void) {}
 void vk_exec_par_priority(int prio);
 static void take_chunks(int t, uint32_t gen) {
     printf("thread %d job %u\n", t, gen);
