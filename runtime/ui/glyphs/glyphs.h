@@ -11,6 +11,9 @@ extern "C" {
 // or not it changed it), so the caller can upload it again when glyphs_generation changes.
 int glyphs_apply(uint64_t addr, int format, uint32_t w, uint32_t h, uint8_t *lin, uint32_t row, uint32_t *gen);
 
+// Whether a texture of this format and size may be the sheet (glyphs_apply decides by its texels).
+int glyphs_may_be(int format, uint32_t w, uint32_t h);
+
 int glyphs_ready(uint32_t shown);
 
 // The icons in effect: MKW_BUTTON_ICONS, or with "auto" the device used last (input_last_device) and the controller's

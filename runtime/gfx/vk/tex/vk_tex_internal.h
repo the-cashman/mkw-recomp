@@ -188,6 +188,7 @@ static inline void unlock_slots_shared(void) { plat_mutex_unlock_shared(&slots_l
 static inline uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }
 static inline uint32_t mip(uint32_t v, unsigned lv) { return umax(v >> lv, 1); }
 
+int tex_apart(const tex_t *t);   // vk_tex_apart.c (MKW_TEX_APART): a chunk's new texture made with the locks let go; 1: they were
 // vk_tex_prefetch.c: set on its thread, which makes and uploads entries no one else sees yet: create_tex gives up
 // instead of freeing memory (released and idle entries are tex_lock's), upload stages without the upload lock and
 // sets tex_pf_failed when it cannot

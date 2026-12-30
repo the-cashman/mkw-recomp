@@ -1054,7 +1054,9 @@ static Tex *create_tex_(const tex_t *t, const TexKey *k, int defer_init) {
             // array 16 times) and hid the render targets that failed after it.
             static struct { int32_t fmt; uint32_t w, h, layers; } seen[64];
             static int nseen;
+            static PlatMutex seen_lock = PLAT_MUTEX_INIT;   // the prefetch thread and MKW_TEX_APART's come without tex_lock
             int k = 0;
+            plat_mutex_lock(&seen_lock);
             while (k < nseen && !(seen[k].fmt == d->format && seen[k].w == w && seen[k].h == h && seen[k].layers == layers)) k++;
             if (k == nseen && nseen < 64) {
                 seen[nseen++] = (typeof(seen[0])){d->format, w, h, layers};
@@ -1062,6 +1064,7 @@ static Tex *create_tex_(const tex_t *t, const TexKey *k, int defer_init) {
                        d->format, w, h, depth, d->target, levels, layers);
                 if (nseen <= 4) vram_log_now();
             }
+            plat_mutex_unlock(&seen_lock);
             tl_rt = tl_remake = 0;
             plat_inc32(&n_failed);
             if (nvn_gpu_only(e->pub.addr) &&
