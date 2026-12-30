@@ -130,22 +130,13 @@ static void wait_space(uint64_t need) {
 // its code there. It costs the copy into the packets, which must stay in the data caches: hence the small buffer.
 _Thread_local RecLocal rec_l;
 
-// MKW_REC_LOCAL_SETS: the descriptor set writes of a batch before its commands, the same driver function over and over. A
-// written set is new in this command buffer (vk_exec_bind.c alloc_set) and only commands after its write name it.
-static int local_sets = -1;
-
 static void local_flush(void) {
     RecLocal *l = &rec_l;
     uint32_t n = l->n;
-    int first = l->nset && RT_KNOB_ON(local_sets);
-    l->n = l->nset = 0;
-    if (first)
-        for (uint32_t t = 0; t < n; t += (uint32_t)(l->w[t] >> 32))
-            if ((l->w[t] & 0xffff) == R_UpdTpl) make_call(l->cb, R_UpdTpl, &l->w[t + 1]);
+    l->n = 0;
     for (uint32_t t = 0; t < n;) {
         uint64_t w = l->w[t];
-        uint32_t op = (uint32_t)(w & 0xffff);
-        if (!first || op != R_UpdTpl) make_call(l->cb, op, &l->w[t + 1]);
+        make_call(l->cb, (uint32_t)(w & 0xffff), &l->w[t + 1]);
         t += (uint32_t)(w >> 32);
     }
 }
@@ -153,39 +144,34 @@ static void local_flush(void) {
 static void *local_put(uint32_t op, size_t bytes) {
     RecLocal *l = &rec_l;
     uint64_t n = 1 + (bytes + 7) / 8;
-    if (l->n + n > l->lim) {
+    if (l->n + n > l->cap) {
         local_flush();
         if (n > l->cap) {   // a packet larger than the buffer: room for this one from now on
             if (n > RING_WORDS) rt_fatal("vk_rec: a packet of %llu bytes", (unsigned long long)bytes);
             free(l->w);
-            l->cap = l->lim = (uint32_t)n;
+            l->cap = (uint32_t)n;
             if (!(l->w = malloc(n * 8))) rt_fatal("vk: out of memory (a chunk's commands)");
         }
     }
     uint64_t *w = &l->w[l->n];
     *w = (uint64_t)op | n << 32;
-    l->n += (uint32_t)n, l->nset += op == R_UpdTpl;
+    l->n += (uint32_t)n;
     return w + 1;
 }
 
 void rec_local_begin(VkCommandBuffer cb) {
-    static int mode = -1, kb[2];   // [1]: in the B blocks (MKW_REC_LOCAL_KB_B)
+    static int mode = -1, kb;
     if (mode < 0) {
-        const char *a = cfg_get("MKW_REC_LOCAL_KB"), *b = cfg_get("MKW_REC_LOCAL_KB_B");
-        int ka = a ? atoi(a) : 0;
-        ka = ka < 4 || ka > 4096 ? 32 : ka;
-        int k2 = b ? atoi(b) : 0;
-        kb[0] = ka, kb[1] = k2 < 4 || k2 > 4096 ? ka : k2;
-        local_sets = rt_knob("REC_LOCAL_SETS", "0");
+        kb = cfg_get("MKW_REC_LOCAL_KB") ? atoi(cfg_get("MKW_REC_LOCAL_KB")) : 0;
+        if (kb < 4 || kb > 4096) kb = 32;
         __atomic_store_n(&mode, rt_knob("REC_LOCAL", "0"), __ATOMIC_RELEASE);
     }
     if (!RT_KNOB_ON(mode)) return;
     if (!rec_l.w) {   // never freed: the chunk threads live for the run
-        rec_l.cap = (uint32_t)(kb[0] > kb[1] ? kb[0] : kb[1]) * 128;
+        rec_l.cap = (uint32_t)kb * 128;
         if (!(rec_l.w = malloc((size_t)rec_l.cap * 8))) rt_fatal("vk: out of memory (a chunk's commands)");
     }
-    rec_l.lim = (uint32_t)kb[kb[0] != kb[1] && rt_ab()] * 128;
-    rec_l.cb = cb, rec_l.n = rec_l.nset = 0;
+    rec_l.cb = cb, rec_l.n = 0;
 }
 
 void rec_local_sync(void) {
