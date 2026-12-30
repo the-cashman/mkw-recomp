@@ -175,22 +175,44 @@ void vk_mem_shadow_ahead(uint64_t fence) {
         stouch[nstouch++] = r, r->sfence = fence, r->stouched = 2, s_ahead++;
     }
     nsnext = 0;
-    if (nstouch) plat_cond_signal(&touch_cv);
+    int wake = nstouch ? touch_waker() : 0;
     plat_mutex_unlock(&touch_lock);
+    touch_signal(wake);
+}
+
+// touch_lock held: something is there for the early thread. 1 when it sleeps: the caller signals it once the lock is free
+// (touch_signal). Only the first to come does: signalled at each pool's first use with the lock held, the kernel call made
+// the chunk threads sleep on the lock, ~3 times in a submission's first chunk and ~7 in the slow ones, and their core was
+// another thread's when it was free again (0.4 ms each; 24 karts, Ryzen 7 5700X3D, 30/12/2026).
+// MKW_TOUCH_WAKE (default 1; 0: as before; "ab").
+static int early_sleeps;                          // touch_lock
+static int touch_wake = -1;
+int touch_waker(void) {
+    if (touch_wake < 0) touch_wake = rt_knob("TOUCH_WAKE", "1");
+    if (!RT_KNOB_ON(touch_wake)) {
+        plat_cond_signal(&touch_cv);
+        return 0;
+    }
+    int w = early_sleeps;
+    early_sleeps = 0;
+    return w;
+}
+void touch_signal(int waker) {
+    if (waker) plat_cond_signal(&touch_cv);
 }
 
 void shadow_touch(PoolRec *r) {
     uint64_t f = vk_exec_recording_fence();
     ahead_note(r, f);
     if (f && __atomic_load_n(&r->ssub, __ATOMIC_RELAXED) == f) return;
-    int early = f && early_mode > 0 && RT_KNOB_ON(early_mode);
+    int early = f && early_mode > 0 && RT_KNOB_ON(early_mode), wake = 0;
     plat_mutex_lock(&touch_lock);
     if (!r->stouched) {
         if (early) {
             if (nstouch == cstouch) vk_mem_grow((void **)&stouch, &cstouch, sizeof *stouch);
             stouch[nstouch++] = r;
             r->sfence = f;
-            plat_cond_signal(&touch_cv);
+            wake = touch_waker();
         } else {
             if (nslate == cslate) vk_mem_grow((void **)&slate, &cslate, sizeof *slate);
             slate[nslate++] = r;
@@ -198,6 +220,7 @@ void shadow_touch(PoolRec *r) {
     }
     r->stouched = 1;   // (from 2: expected, on the list already, and used now)
     plat_mutex_unlock(&touch_lock);
+    touch_signal(wake);
 }
 
 // vk_pool_fini, after the pool left the index: off the touched list before its record goes.
@@ -520,7 +543,9 @@ static void early_main(void *arg) {
     for (;;) {
         if ((!nstouch && !want_new) || !RT_KNOB_ON(early_mode)) {   // "ab" switches without a signal: the timeout looks
                                                                        // again
+            early_sleeps = 1;
             plat_cond_wait_ms(&touch_cv, &touch_lock, 50);
+            early_sleeps = 0;
             continue;
         }
         plat_mutex_unlock(&touch_lock);

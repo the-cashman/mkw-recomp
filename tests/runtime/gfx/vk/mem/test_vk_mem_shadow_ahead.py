@@ -39,6 +39,8 @@ static void vk_mem_grow(void **p, int *cap, size_t size) {
     *cap = *cap ? *cap * 2 : 4;
     *p = realloc(*p, (size_t)*cap * size);
 }
+int touch_waker(void);
+void touch_signal(int waker);
 #include "ahead.inc"
 static void synced(PoolRec *r, uint64_t f) { r->ssub = f, r->stouched = 0; }
 

@@ -206,6 +206,8 @@ extern int nspend;
 int spend_next(int i, uint64_t a, uint64_t b);   // shadow_lock: the first from i on that overlaps [a, b); nspend: none
 extern PlatMutex touch_lock;             // innermost: after shadow_lock (vk_mem_shadow.c)
 extern PlatCond touch_cv;
+int touch_waker(void);                   // touch_lock held, work for the early thread added: 1 when it is to be woken, by
+void touch_signal(int waker);            // touch_signal once touch_lock is free (vk_mem_shadow.c, MKW_TOUCH_WAKE)
 extern uint64_t s_part, s_wb_bytes;      // shadow_lock (s_part also under touch_lock when it changes)
 extern int32_t n_mbase;                  // shadow_lock (read without it): pending writes with a merge base
 extern int n_want;                       // shadow_lock: this part's merge ranges without a base
