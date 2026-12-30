@@ -633,6 +633,7 @@ static const CfgRow rows[] = {
     K("QORDER_LOG"),
     K("QUEUE_HOLD_MS"),
     K("QUEUE_WAITS"),
+    K("RACE_GPU_ONLY"),   // vk_memory.c: a counter record the CPU writes is no read of the GPU's for the shadow copies
     K("RB_EXTRA_MIB"),
     K("RDOC"),
     K("RDOC_DIR"),

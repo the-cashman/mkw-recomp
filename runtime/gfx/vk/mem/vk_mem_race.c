@@ -43,6 +43,7 @@ static uint64_t ctmp;
 // srace lines). The game, told a fence is done once recorded, rewrote such bytes when the GPU ran behind (fe3: 20
 // copies at the first frame of a B block, the GPU 6 submissions behind); a wait before every part cost 7.7 ms each (fe1).
 static uint64_t r_waits, r_wait_ns;   // shadow_lock: since the last log
+static uint64_t r_last_lo, r_last_hi;    // race_lock: the noted range the last such copy changed
 
 // MKW_SHADOW_RACE=frame (race_on 3): could the game build frame N+1 while frame N is still being recorded and drawn?
 // Today it cannot: it waits for N's fence first (nvnSyncWait, ~14 ms a frame in split screen, sim2-crit). Here the
@@ -192,14 +193,14 @@ uint64_t race_check(const PoolRec *r, uint64_t a, uint64_t b, uint64_t sync, con
         uint64_t lo = n->lo > a ? n->lo : a, hi = n->hi < b ? n->hi : b, len = hi - lo;
         const uint8_t *s = r->smap + (lo - r->import_lo);
         if (race_on == 2 && old) {
-            if (memcmp(old + (lo - a), s, len)) r_hits++, wait = n->fence;
+            if (memcmp(old + (lo - a), s, len)) r_hits++, wait = n->fence, r_last_lo = n->lo, r_last_hi = n->hi;
             continue;
         }
         if (len > ctmp && !(tmp = realloc(tmp, ctmp = len))) rt_fatal("vk: out of memory (MKW_SHADOW_RACE)");
         if (old) memcpy(tmp, old + (lo - a), len);
         else mem_copy_out(tmp, lo, len);
         if (race_on == 2) {
-            if (memcmp(tmp, s, len)) r_hits++, wait = n->fence;
+            if (memcmp(tmp, s, len)) r_hits++, wait = n->fence, r_last_lo = n->lo, r_last_hi = n->hi;
             continue;
         }
         uint64_t diff = 0, first = UINT64_MAX, last = 0;
@@ -254,6 +255,9 @@ void race_log(uint64_t frame) {
     rt_log("mem: shadow race at frame %llu: %llu copies over ranges a running submission reads, %llu bytes changed; "
            "%d ranges noted; %llu copies waited for it, %.1f ms", (unsigned long long)frame, (unsigned long long)r_hits,
            (unsigned long long)r_bytes, live_notes(), (unsigned long long)r_waits, r_wait_ns / 1e6);
+    if (r_waits)
+        rt_log("mem: shadow race: the last such copy changed what was read at [%#llx, %#llx)", (unsigned long long)r_last_lo,
+               (unsigned long long)r_last_hi);
     r_hits = r_bytes = r_waits = r_wait_ns = 0;
     plat_mutex_unlock(&race_lock);
 }
