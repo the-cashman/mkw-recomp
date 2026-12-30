@@ -173,8 +173,9 @@ static int frame_prio(uint64_t all) {
 // does not wait for the chunk thread's slice to end. In 5 s of a 24-kart Grand Prix (guest-p3, Ryzen 7 with 8 cores,
 // 30/12/2026) threads of the frame waited 1 to 3 ms for a processor about 125 times, most of them behind a chunk thread.
 // MKW_SLICE_CHUNKS (default 0; 1; "ab"; with MKW_SLICE): the chunk threads with the short slice too.
-// Off: no gain. Frame +0.01 ms +-0.42 (p95 +0.09 +-1.00), with the chunk threads too +0.23 +-0.42 more (A/B in blocks of 2 s, 60 s of a 24-kart Grand Prix at 240 fps asked, 30/12/2026,
-// chain-slice). Whether those waits got shorter was not measured.
+// Off: no gain. Frame +0.01 ms +-0.42 (p95 +0.09 +-1.00), with the chunk threads too +0.23 +-0.42 more (A/B in blocks
+// of 2 s, 60 s of a 24-kart Grand Prix at 240 fps asked, 30/12/2026, chain-slice). Whether those waits got shorter was
+// not measured.
 #define SLICE_US 300
 static uint32_t slice_gen, slice_chunk;   // counts the changes; the chunk threads' slice, 0: the system's own
 static void slices(void) {

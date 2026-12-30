@@ -119,8 +119,9 @@ static uint64_t s_jobs, s_bytes, s_base_bytes, s_fallback, s_dispatches, s_notes
 // pages a changed piece touches. A page is left out only when the submission's jobs cover the whole range and nothing else
 // wrote the shadow there: a write straight into a pool's shadow marks the pool (vk_mem_gpu_wrote, PoolRec.direct), and a
 // job copied whole, one merged at an earlier part or a merge past MAP_UNITS has no map, so its range is compared as before.
-// Off: no gain with MKW_WB_BATCH (frame +0.04 ms +-0.38; A/B in blocks of 2 s, 60 s of a 24-kart Grand Prix at 240 fps asked, 30/12/2026, chain-u1).
-// "check" found no page left out wrongly in 6,000 frames, every range with its map (chain-mapchk).
+// Off: no gain with MKW_WB_BATCH (frame +0.04 ms +-0.38; A/B in blocks of 2 s, 60 s of a 24-kart Grand Prix at 240 fps
+// asked, 30/12/2026, chain-u1). "check" found no page left out wrongly in 6,000 frames, every range with its map
+// (chain-mapchk).
 #define MAP_SLOTS 64
 #define MAP_UNITS 16384u
 typedef struct { const PoolRec *r; uint64_t lo, hi; uint32_t w0; } MapJob;   // bytes of the pool, its first word's number

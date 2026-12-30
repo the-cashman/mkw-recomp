@@ -1210,8 +1210,9 @@ static int vk_be_fence_wait_issued(uint64_t value, uint64_t timeout_ns) {
 // The image acquire's wait for the frame that replaced the image (nvn_api_obj.c acquire_wait). With MKW_FENCE_CUT it ends
 // at that frame's cut too with MKW_ACQUIRE_CUT=1 (default 0; "ab"): what it protects is the game's memory the frame still reads,
 // which the shadow copies wait for on their own after a cut (vk_mem_race.c), and the image itself is only drawn to by
-// commands queued behind the frame's. Not with frame generation, whose own queue may read the image. Off: it takes 1.0 ms
-// a frame off the main thread's wait and nothing off the frame (+0.16 ms +-0.37; A/B in blocks of 2 s, 60 s of a 24-kart Grand Prix at 240 fps asked, 30/12/2026, chain-u2).
+// commands queued behind the frame's. Not with frame generation, whose own queue may read the image. Off: it takes 1.0
+// ms a frame off the main thread's wait and nothing off the frame (+0.16 ms +-0.37; A/B in blocks of 2 s, 60 s of a
+// 24-kart Grand Prix at 240 fps asked, 30/12/2026, chain-u2).
 static int acquire_cut(void) {
     static int mode = -1;
     if (mode < 0) mode = vk_fg_wanted() ? 0 : rt_knob("ACQUIRE_CUT", "0");
