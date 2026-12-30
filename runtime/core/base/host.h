@@ -200,6 +200,7 @@ void mem_freeze_hold(uint64_t a, uint64_t n, int on);      // on 1: the regions 
                                                            // until the matching call with 0 (holds are counted)
 int mem_frozen(uint64_t a);                                // the 2 MiB region of a is frozen: no page in it changed
                                                            // since its freeze
+void mem_thaw_pages(uint64_t base, const uint64_t *bits, uint64_t n);   // mem_thaw of the pages whose bit is set, by runs
 void mem_thaw(uint64_t a, uint64_t n);                     // makes the frozen regions over [a, a+n) writable again;
                                                            // before a kernel write (file read, socket receive) into
                                                            // guest memory (mem_io_begin);
@@ -252,6 +253,8 @@ void mem_spill_stats(int64_t out[5]);                      // spilled now; total
 // (fence: its value) until first touched, counting the game's touches before the GPU finished it.
 int mem_early_on(void);
 int mem_early_waits(void);   // an early read of what the GPU writes waits (MKW_EARLY_READ 2 or 3)
+int mem_early_logging(void);   // MKW_EARLY_LOG=1 inside MKW_PROBE's window: the touches, writes, parts and write-backs of
+                               // the frame, a line each (memory_early_diag.c), to join offline
 // MKW_FENCE_EARLY (nvn_api_core.c nvnSyncWait): the game's fence waits end once the submit is recorded, before its GPU
 // work; mem_early_rel is the newest fence so released. An early read then also waits for a writer up to it (the console
 // game finds its bytes there after the wait), and the shadow copy waits for its GPU (vk_sync.c prologue).
@@ -272,7 +275,13 @@ void mem_early_sub_wrote(const uint64_t *r, int n, uint64_t fence);      // MKW_
                                                                           // n (addr, size) pairs known at its submit
 // MKW_EARLY_PART (memory_early_sub.c): an early read waits for the part of the submission with the page's last write
 int mem_early_part_on(void);
-void mem_early_set_part(int (*part_wait)(uint64_t value, uint64_t timeout_ns), int (*gpu_wait)(uint64_t, uint64_t));
+// deliver: page's bytes of fence into guest memory, its part done (NULL: the GPU wrote them there); 0: only at the fence
+void mem_early_set_part(int (*part_wait)(uint64_t value, uint64_t timeout_ns), int (*gpu_wait)(uint64_t, uint64_t),
+                        int (*deliver)(uint64_t page, uint64_t fence));
+void mem_early_alias(uint64_t fence, uint64_t runs);                   // fence's GPU work goes with submission runs (nvn_qorder.c)
+void mem_early_part_wake(void);                                        // the completion thread: done advanced
+int mem_early_put(uint64_t a, const uint8_t *src, uint64_t n, const uint64_t *mask);   // a write-back's bytes (a bit
+                                                                          // each) into a watched page, which stays so
 uint64_t mem_early_part_gpu(uint64_t page, uint64_t fence);   // the GPU reached fence (not yet its completion)
 int mem_early_part_pages(uint64_t *pages, int max, uint64_t fence);   // the pages early reads wait for, not yet
                                                                       // published for fence

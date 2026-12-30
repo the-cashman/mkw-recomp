@@ -285,7 +285,7 @@ int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t *mem, 
 // A read of an image region in two steps (vk_tex_wb.c): the copy into the open upload batch, then, once that batch is
 // done (vk_upload_flush(1)), its rows into mem (NULL: only the staging freed). Nothing between needs the texture lock.
 typedef struct { VkBuffer sb; VmaAllocation sa; uint8_t *stg; size_t slice, ib; uint32_t w; int rgb, fmt; } TexRead;
-// into: the copy goes in that command buffer instead of the upload batch. 0: nothing to read
-int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd, VkCommandBuffer into);
+int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd);   // 0: nothing to read
+int image_read_record_in(VkCommandBuffer cb, Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd);   // into cb
 void image_read_rows(const Region *g, TexRead *rd, uint8_t *mem);
 int storage_texels(const tex_t *t, const Region *g, const NVNcopyRegion *r, uint8_t *mem, int write);
