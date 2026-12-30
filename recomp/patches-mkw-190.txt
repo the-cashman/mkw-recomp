@@ -2913,3 +2913,7 @@ site logichz main 4ac0a8 1e240ca4 1e240ca4 f81f0ff0 bd000bff bd000ffe @page:x16 
 site logichz main 4ac0dc 1e232800 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0060 bd400bff f84107f0   # same: a step adds its share of the change
 site logichz main 4a6438 bd468904 f81f0ff0 @page:x16 bd4a4a04 f84107f0   # lerp 0.3 a step: f_4a0fc0 x19+a4, the direction a bot swerves to
 site logichz main 4add64 1e202829 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1f1f0409 bd400bff f84107f0   # ramp: +0x168 += +0x170 / 180 a step -> per frame: a bot's arc through the air
+# A spring's turn of the body: the integrator takes +0x314 of the kart as a turn per 1/60 s (63fcc8 multiplies it by the step), the springs add what they moved in this step
+site logichz main 649e64 1e222821 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1e3f183f 1e222be1 bd400bff f84107f0   # turn per step -> per 1/60 s: spring +0x3a4
+site logichz main 64a094 1e222821 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1e3f183f 1e222be1 bd400bff f84107f0   # turn per step -> per 1/60 s: spring +0x3a8, the angle a drift opens
+site logichz main 64a24c 1e212800 f81f0ff0 bd000bff @page:x16 bd4a3e1f 1e3f181f 1e212be0 bd400bff f84107f0   # turn per step -> per 1/60 s: spring +0x3ac

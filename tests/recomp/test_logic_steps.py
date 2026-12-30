@@ -576,6 +576,18 @@ def test_a_spring_of_the_kart_follows_the_same_curve_at_every_rate(spring: tuple
     assert curve(hz) == pytest.approx(curve(60), abs=0.06 * top)
 
 
+@pytest.mark.parametrize("hz", [120, 144, 240])
+@pytest.mark.parametrize("add", [("649e64", 1, 2), ("64a094", 1, 2), ("64a24c", 0, 1)])
+def test_a_spring_turns_the_body_as_far_at_every_rate(add: tuple, hz: int) -> None:
+    """The integrator turns the body by +0x314 times the step. The springs of 0x649a70 add how far they moved in the step:
+    added as it is, that counted for half at 120 Hz, and a drift's hop turned the kart a third less."""
+    site, moved, turn = add
+    r = 60 / hz
+    steering, whole = 0.002, 0.3
+    turned = sum(frun(site, {moved: whole * r / 60, turn: steering}, hz, moved) * r for _ in range(hz))
+    assert turned == pytest.approx(whole + 60 * steering)
+
+
 # (target - stick, the limit's step with the last change in its third register, the stick's add) with their registers:
 # x and y of f_4a0fc0 and of f_4ac020
 STICKS = [
