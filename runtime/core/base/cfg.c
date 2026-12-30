@@ -635,6 +635,7 @@ static const CfgRow rows[] = {
     K("QORDER_LOG"),
     K("QUEUE_HOLD_MS"),
     K("QUEUE_WAITS"),
+    K("RACE_GPU_ONLY"),   // vk_memory.c: a counter record the CPU writes is no read of the GPU's for the shadow copies
     K("RB_EXTRA_MIB"),
     K("RDOC"),
     K("RDOC_DIR"),
@@ -645,6 +646,8 @@ static const CfgRow rows[] = {
     K("REC_DIFF"),
     K("REC_DUMP"),
     K("REC_HANDOVER"),
+    K("REC_LOCAL"),   // vk_rec.c: a chunk thread makes its Vulkan calls some tens of draws at a time
+    K("REC_LOCAL_KB"),
     K("REC_SET_WRITE"),
     K("REEXEC"),
     K("REG_LATE"),
@@ -747,6 +750,7 @@ static const CfgRow rows[] = {
     K("SPEC_ISA"),
     K("SPEC_MAX"),
     K("SPEC_STATS"),
+    K("SPEND_BOX"),    // vk_mem_wback.c: pending GPU writes searched by their ends in 512-byte steps first
     K("SPIN"),
     K("SPIN_HANDOFF_US"),
     K("SPIRV"),

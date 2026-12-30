@@ -3,16 +3,17 @@
 
 Why: an update of the port or of Mesa changes code, and clang drops the counts of a changed function without a word (the
 shipped 1.9.0 profile lost its busiest functions that way: tuned.py). Run it again after an update. Nothing in OUT changes
-until everything is built and checked; any failure ends it with a non-zero code and the old files in place.
+until everything is built and checked; any failure ends it with a non-zero code and the old files in place, and the next
+attempt uses the races already run while the counting builds are the same.
 
 Usage (python3's standard library; the builds run through --box, the driver's in radv.py's own container):
   python3 tools/build/retune.py OUT --exefs DIR --runner 'CMD {course} {mkw} {lib} {icd} {out}' [--box 'CMD ...']
-      [--courses A,B,...] [--march znver3] [--no-radv] [--keep-raw]
---runner plays one race: it starts {mkw} with the library {lib} and VK_DRIVER_FILES={icd} (empty with --no-radv) on {course}
+      [--courses A,B,...] [--march znver3] [--jobs N] [--radv] [--keep-raw]
+--runner plays one race: it starts {mkw} with the library {lib} and VK_DRIVER_FILES={icd} (empty without --radv) on {course}
     for 45 s or more with that driver's pipelines warm, lets the game end by itself, and leaves the *.profraw files of its
     working folder in {out}.
 --box runs what needs clang, lld, ninja and uv, with this repository as its working folder (a container's command line).
-OUT gets mkw, mkwgame.so, mkwgame.id, radv/ (radv.py's OUT) and stamp.json. Hold one course out of --courses and race it
+OUT gets mkw, mkwgame.so, mkwgame.id, stamp.json and with --radv radv/ (radv.py's OUT). Hold one course out of --courses and race it
 with the old and the new files: a gain on the trained courses alone is overfitting.
 """
 
@@ -26,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -56,17 +58,32 @@ def race(args: argparse.Namespace, course: str, icd: str) -> list[Path]:
     train = TUNED / "train"
     names = {"course": course, "mkw": train / "mkw", "lib": train / "mkwgame.so", "icd": icd, "out": out}
     cmd = [part.format(**names) for part in shlex.split(args.runner)]
+
+    def counts() -> list[Path]:
+        raws = [p for p in out.glob("*.profraw") if p.stat().st_size]
+        driver = [p for p in raws if p.name.startswith("radv-")]
+        return raws if len(raws) - len(driver) >= 2 and (driver or not icd) else []
+
+    if raws := (out / "done").exists() and counts():
+        print(f"retune: race {course}: counts of these builds are there from a run before", flush=True)
+        return raws
     for attempt in (1, 2):
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
         print(f"retune: race {course} ({attempt}) ...", flush=True)
         rc = subprocess.run(cmd, check=False).returncode
-        raws = [p for p in out.glob("*.profraw") if p.stat().st_size]
-        driver = [p for p in raws if p.name.startswith("radv-")]
-        if rc == 0 and len(raws) - len(driver) >= 2 and (driver or not icd):
+        if rc == 0 and (raws := counts()):
+            (out / "done").touch()
             return raws
-        print(f"retune: {course}: rc {rc}, {len(raws)} profiles", flush=True)
+        print(f"retune: {course}: rc {rc}, {len(list(out.glob('*.profraw')))} profiles", flush=True)
     raise Failed(f"no counts from two races on {course}")
+
+
+def digest(*files: Path) -> str:
+    h = hashlib.sha256()
+    for p in files:
+        h.update(p.read_bytes())
+    return h.hexdigest()
 
 
 def same_id(folder: Path) -> str:
@@ -87,20 +104,33 @@ def main() -> None:
     ap.add_argument("--courses", default=COURSES)
     ap.add_argument("--march", default="native")
     ap.add_argument("--gen", help="the generated C, as the box sees it (default: made from --exefs, 0.9 GB)")
-    ap.add_argument("--no-radv", action="store_true")
+    ap.add_argument(
+        "--jobs", type=int, default=1, help="runners at a time; above 1 only when they queue the races themselves"
+    )
+    ap.add_argument(
+        "--radv", action="store_true", help="a private driver too (31 %% fewer cycles in RADV, no frame gain)"
+    )
     ap.add_argument("--keep-raw", action="store_true", help="the races' files stay in build/tuned/raw")
     args = ap.parse_args()
     out, box = args.out.expanduser().absolute(), shlex.split(args.box)
     tuned = [*box, "uv", "run", "tools/build/tuned.py"]
     common = ["--exefs", args.exefs, "--march", args.march, *(["--gen", args.gen] if args.gen else [])]
-    icd = "" if args.no_radv else str(TUNED / "train/radv/icd.json")
+    icd = "" if not args.radv else str(TUNED / "train/radv/icd.json")
 
     step("counting runtime and library", [*tuned, "train", *common])
     if icd:
         step("counting driver", [sys.executable, str(RADV), "build", str(TUNED / "train/radv"), "--train", "--force",
                                  "--march", args.march])  # fmt: skip
     same_id(TUNED / "train")
-    raws = [p for c in args.courses.split(",") for p in race(args, c, icd)]
+    # the races of an attempt that failed later on are kept, and used again while the counting builds are the same
+    raw = TUNED / "raw"
+    key = digest(*(p for p in sorted((TUNED / "train").rglob("*")) if p.is_file()))
+    if not (raw / "builds").is_file() or (raw / "builds").read_text() != key:
+        shutil.rmtree(raw, ignore_errors=True)
+        raw.mkdir(parents=True)
+        (raw / "builds").write_text(key)
+    with ThreadPoolExecutor(args.jobs) as pool:
+        raws = [p for r in pool.map(lambda c: race(args, c, icd), args.courses.split(",")) for p in r]
     rel = [str(p.relative_to(ROOT)) for p in raws]
     ours = [p for p in rel if not Path(p).name.startswith("radv-")]
     step("tuned runtime and library", [*tuned, "build", *common, "--raw", *ours])
@@ -118,7 +148,7 @@ def main() -> None:
         shutil.copy2(TUNED / name, new / name)
     commit = subprocess.run(["git", "describe", "--always", "--dirty", "--tags"], cwd=ROOT, capture_output=True, text=True,
                             check=False).stdout.strip()  # fmt: skip
-    files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (new / "mkw", new / "mkwgame.so")}
+    files = {p.name: digest(p) for p in (new / "mkw", new / "mkwgame.so")}
     stamp = {"commit": commit, "id": gid, "march": args.march, "courses": args.courses.split(","), "sha256": files}
     (new / "stamp.json").write_text(json.dumps(stamp, indent=1) + "\n")
     old = out.with_name(out.name + ".old")
@@ -128,7 +158,7 @@ def main() -> None:
         out.rename(old)  # kept: the way back
     new.rename(out)
     if not args.keep_raw:
-        shutil.rmtree(TUNED / "raw")
+        shutil.rmtree(raw)
     print(
         f"retune: {out}: {commit}, id {gid}, {len(raws)} profiles"
         + (f"; the files before it are in {old.name}" if had else "")

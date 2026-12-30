@@ -1236,6 +1236,7 @@ static void chunk_record(int k, int t, int again) {
     if (again) *ex = *c->ex0, memset(&c->counters, 0, sizeof c->counters);   // the first recording is not submitted
     else *c->ex0 = *ex;
     ex->cb = c->cb = chunk_cb(t, P.fence);
+    rec_local_begin(c->cb);   // MKW_REC_LOCAL
     ex->fence = P.fence;
     vk_mem_recording(P.fence);
     vk_completion_defer(&c->done);
@@ -1293,11 +1294,13 @@ static void chunk_record(int k, int t, int again) {
     vk_exec_chunk_end(ex);
     c->left = vk_exec_chunk_layers_left();
     vk_tmp_chunk(0);
+    rec_local_end();
     // Ended here, on the thread whose pool it comes from: the replay thread that submits it must not touch it, as this
     // thread may then be recording its next chunk from the same pool (vk_sync_split_with).
     vkEndCommandBuffer(c->cb);
     if (t) vk_exec_draw_timing_chunk();   // MKW_REPLAY_PAR_DRAW_TIMES: its stage times, apart from the replay thread's
     vk_mem_count_flush();   // MKW_COUNT_LOCAL: this chunk's census counts
+    vk_tmp_count_flush();   // and its scene draws
     vk_exec_cond_use(NULL, 0);
     vk_completion_defer(NULL);
     vk_exec_frame_cur = &vk_exec_frame_all;
@@ -1363,7 +1366,9 @@ static void take_chunks(int t, uint32_t gen) {
         int k = (int)(uint32_t)v;
         if (!chunk_wait(k, gen)) return;
         k = P.reverse ? P.nch - 1 - k : k < P.norder && P.order[k] < P.nch ? P.order[k] : k;
+        simtrace("kb", P.fence, (uint64_t)k, (uint64_t)t);   // MKW_SIMTRACE: thread t records chunk k
         chunk_record(k, t, 0);
+        simtrace("ke", P.fence, (uint64_t)k, (uint64_t)t);
         plat_mutex_lock(&P.lock);   // the replay thread may wait for this chunk to send it (send_ready)
         if (!k) P.ch0_rdy_ns += kern_now_ns() - P.t_job;
         __atomic_store_n(&P.ready[k], 1, __ATOMIC_RELEASE);

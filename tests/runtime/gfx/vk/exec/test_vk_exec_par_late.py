@@ -22,7 +22,7 @@ HARNESS = r"""
 #include <stdlib.h>
 typedef int PlatMutex, PlatCond;
 static struct {
-    uint64_t next, t_job, ch0_rdy_ns;
+    uint64_t next, t_job, ch0_rdy_ns, fence;
     uint32_t gen;
     int avail, walking, nch, reverse, norder, order[8], ready[8];
     PlatMutex lock;
@@ -34,6 +34,7 @@ static void plat_mutex_unlock(PlatMutex *m) { --*m; }
 static void plat_cond_broadcast(PlatCond *c) { (void)c; }
 static void plat_cond_wait(PlatCond *c, PlatMutex *m) { (void)c, (void)m; printf("stuck"); exit(0); }
 static uint64_t kern_now_ns(void) { return 1; }
+#define simtrace(...) ((void)0)
 static void send_ready(int wait) { (void)wait; }
 static void take_chunks(int t, uint32_t gen);
 static int late_at = -1;   // a thread of the first job wakes once this chunk of the second is recorded
