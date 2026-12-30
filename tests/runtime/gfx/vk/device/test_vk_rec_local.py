@@ -6,6 +6,8 @@ calls printing themselves:
 - a command for the recorder thread's command buffer still goes into the ring, on the same thread, and one for any other
   is the caller's; after the end nothing is taken any more.
 - a suspended part takes no packets, so calls made directly stay behind the ones before them; resume goes on.
+- MKW_REC_LOCAL_SETS: the set writes of a batch before its other commands, each kind in order.
+- MKW_REC_LOCAL_KB_B: the B blocks' own size.
 - with the switch off no buffer is taken, and off is the default.
 
 Usage: uv run pytest tests/runtime/gfx/vk/device/test_vk_rec_local.py
@@ -36,8 +38,15 @@ static struct Cb chunk = {'c'}, ringcb = {'r'}, other = {'o'};
 #define RT_KNOB_ON(m) (m)
 #define rt_fatal(...) (printf(__VA_ARGS__), exit(3))
 static const char *knob, *kb_;
-static const char *cfg_get(const char *n) { return !strcmp(n, "MKW_REC_LOCAL_KB") ? kb_ : NULL; }
-static int rt_knob(const char *n, const char *def) { (void)n; return atoi(knob ? knob : def); }
+static const char *sets_, *kb_b;
+static int ab;
+static int rt_ab(void) { return ab; }
+static const char *cfg_get(const char *n) { return !strcmp(n, "MKW_REC_LOCAL_KB") ? kb_ : !strcmp(n, "MKW_REC_LOCAL_KB_B") ? kb_b : NULL; }
+static int rt_knob(const char *n, const char *def) {
+    const char *v = !strcmp(n, "REC_LOCAL_SETS") ? sets_ : knob;
+    return atoi(v ? v : def);
+}
+enum { R_UpdTpl = 7 };
 static VkCommandBuffer rec_cb = &ringcb;
 static int rec_live = 1;
 #include "local_type.inc"
@@ -58,6 +67,8 @@ int main(int argc, char **argv) {
     const char *t = argv[1];
     (void)argc;
     knob = strcmp(t, "default") ? "1" : NULL, kb_ = "4";   // 512 words
+    if (!strcmp(t, "sets")) sets_ = "1";
+    if (!strcmp(t, "sizes")) kb_b = "8";
     rec_local_begin(&chunk);
     if (!strcmp(t, "order") || !strcmp(t, "default")) {
         for (uint64_t i = 0; i < 3; i++) cmd(&chunk, 1, i, 8);
@@ -81,6 +92,19 @@ int main(int argc, char **argv) {
         printf("execute ");
         cmd(&chunk, 1, 2, 8);
         rec_local_end();
+    } else if (!strcmp(t, "sets") || !strcmp(t, "sets off")) {   // twice: a batch has only its own
+        for (uint64_t i = 0; i < 8; i += 4) {
+            cmd(&chunk, 1, i, 8), cmd(&chunk, R_UpdTpl, i + 1, 24), cmd(&chunk, 2, i + 2, 8), cmd(&chunk, R_UpdTpl, i + 3, 8);
+            rec_local_sync();
+            printf("| ");
+        }
+    } else if (!strcmp(t, "sizes")) {   // 512 words in the A blocks, 1024 in the B ones
+        for (ab = 0; ab < 2; ab++) {
+            rec_local_begin(&chunk);
+            for (uint64_t i = 0; i < 7; i++) cmd(&chunk, 2, i, 800);
+            printf("| ");
+            rec_local_end();
+        }
     } else if (!strcmp(t, "suspend")) {
         cmd(&chunk, 1, 1, 8);
         int saved = rec_suspend();
@@ -117,6 +141,9 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         ("large", "c1:1 c3:2 | c1:3"),   # the buffer is then as large as that packet
         ("others", "ring1:2 direct1:3 | c1:1 c1:4"),
         ("sync", "c1:1 execute c1:2"),
+        ("sets", "c7:1 c7:3 c1:0 c2:2 | c7:5 c7:7 c1:4 c2:6 |"),
+        ("sets off", "c1:0 c7:1 c2:2 c7:3 | c1:4 c7:5 c2:6 c7:7 |"),
+        ("sizes", "c2:0 c2:1 c2:2 c2:3 c2:4 | c2:5 c2:6 | c2:0 c2:1 c2:2 c2:3 c2:4 c2:5 c2:6"),
         ("suspend", "c1:1 direct1:2 direct1:3 ring1:5 | c1:4"),
     ],
 )

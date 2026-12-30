@@ -61,7 +61,8 @@ extern int nlz;
 typedef struct {
     VkCommandBuffer cb, held;   // NULL: this thread makes its calls at once; held: cb while rec_suspend is on
     uint64_t *w;
-    uint32_t n, cap;            // words used, room
+    uint32_t n, cap, lim;       // words used, room, and how many of it this chunk uses (MKW_REC_LOCAL_KB)
+    uint32_t nset;              // set writes among them
     int on;                     // the packet being built goes here, not into the ring
 } RecLocal;
 extern _Thread_local RecLocal rec_l;

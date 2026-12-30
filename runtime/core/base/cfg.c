@@ -647,6 +647,8 @@ static const CfgRow rows[] = {
     K("REC_HANDOVER"),
     K("REC_LOCAL"),   // vk_rec.c: a chunk thread makes its Vulkan calls some tens of draws at a time
     K("REC_LOCAL_KB"),
+    K("REC_LOCAL_KB_B"),
+    K("REC_LOCAL_SETS"),
     K("REC_SET_WRITE"),
     K("REEXEC"),
     K("REG_LATE"),
