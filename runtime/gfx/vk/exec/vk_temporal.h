@@ -34,6 +34,7 @@ void vk_tmp_shutdown(void);   // before the device goes
 // upscaler took its place). vk_tmp_dispatch: each dispatch, 1 when the upscaler replaced it. vk_tmp_viewport: the
 // viewport a draw records, with this frame's jitter when the draw is the scene's.
 int vk_tmp_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs);
+void vk_tmp_count_flush(void);   // this thread's draw counts into the frame's (a chunk's end)
 int vk_tmp_dispatch(VkExec *ex, const GfxShader *cs, int groups_x);
 void vk_tmp_viewport(const VkExec *ex, VkViewport *v);
 int vk_tmp_scene_draw(void);   // 1 while the draw being recorded is the scene's and its textures take the mip bias

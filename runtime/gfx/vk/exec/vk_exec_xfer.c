@@ -329,7 +329,7 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
         return;
     }
     VkMemSpan m;
-    if (!vk_mem_resolve(p->addr, sizeof(NVNcounterData), &m))
+    if (!vk_mem_resolve_cpu(p->addr, sizeof(NVNcounterData), &m))   // (counter_cb and oq_cb write it, on the CPU)
         rt_fatal("vk: counter report at %#llx is in no memory pool", (unsigned long long)p->addr);
     vk_mem_count(m.cls, VK_MUSE_GPU_WRITE, sizeof(NVNcounterData));
     if (samples) oq_report(ex, p->addr);
@@ -367,7 +367,7 @@ static int counter_word(uint64_t addr, uint64_t *v) {
         if (pending[i].addr == addr && pending[i].fence > done) return *v = 0, pending[i].unknown ? 2 : 1;
     }
     VkMemSpan m;
-    if (nvn_gpu_only(addr) || !vk_mem_resolve(addr, sizeof *v, &m)) return 0;
+    if (nvn_gpu_only(addr) || !vk_mem_resolve_cpu(addr, sizeof *v, &m)) return 0;
     memcpy(v, (const void *)(uintptr_t)addr, sizeof *v);
     vk_mem_count(m.cls, VK_MUSE_CPU_READ, sizeof *v);
     return 1;
@@ -412,7 +412,7 @@ int vk_exec_cond_plan(VkCondPlan *cp, uint32_t op, const void *payload) {
     if (op == OP_REPORT_COUNTER) {
         const p_report_counter *p = payload;
         VkMemSpan m;
-        if (nvn_gpu_only(p->addr) || !vk_mem_resolve(p->addr, sizeof(NVNcounterData), &m)) return -1;
+        if (nvn_gpu_only(p->addr) || !vk_mem_resolve_cpu(p->addr, sizeof(NVNcounterData), &m)) return -1;
         if (cp->n == VK_COND_PLAN_REPORTS) memmove(cp->addr, cp->addr + 1, sizeof cp->addr[0] * --cp->n),
                                            memmove(cp->unknown, cp->unknown + 1, (size_t)cp->n);
         cp->addr[cp->n] = p->addr, cp->unknown[cp->n++] = p->type == NVN_COUNTER_TYPE_SAMPLES_PASSED;

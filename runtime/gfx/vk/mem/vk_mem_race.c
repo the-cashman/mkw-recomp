@@ -43,6 +43,7 @@ static uint64_t ctmp;
 // srace lines). The game, told a fence is done once recorded, rewrote such bytes when the GPU ran behind (fe3: 20
 // copies at the first frame of a B block, the GPU 6 submissions behind); a wait before every part cost 7.7 ms each (fe1).
 static uint64_t r_waits, r_wait_ns;   // shadow_lock: since the last log
+static uint64_t r_last_lo, r_last_hi;    // race_lock: the noted range the last such copy changed
 
 // MKW_SHADOW_RACE=frame (race_on 3): could the game build frame N+1 while frame N is still being recorded and drawn?
 // Today it cannot: it waits for N's fence first (nvnSyncWait, ~14 ms a frame in split screen, sim2-crit). Here the
@@ -90,6 +91,16 @@ void race_wait(uint64_t fence) {
     r_waits++, r_wait_ns += kern_now_ns() - t0;
 }
 
+// race_lock held: the finished notes at the front of a bucket go.
+static void notes_drop(__typeof__(bucket[0]) *bk, uint64_t done) {
+    while (bk->head < bk->n && bk->v[bk->head].fence <= done) bk->head++;
+    if (bk->head == bk->n) bk->head = bk->n = 0;
+    else if (bk->head > 64 && bk->head * 2 > bk->n) {   // noted out of order (chunk threads): a done one may linger
+        memmove(bk->v, bk->v + bk->head, (size_t)(bk->n - bk->head) * sizeof *bk->v);
+        bk->n -= bk->head, bk->head = 0;
+    }
+}
+
 // Recording thread, at a resolve of shadow pool r.
 void race_note(const PoolRec *r, uint64_t lo, uint64_t hi) {
     if (tail_only && !vk_exec_tail) return;
@@ -100,6 +111,9 @@ void race_note(const PoolRec *r, uint64_t lo, uint64_t hi) {
     int *n = &nnotes, *c = &cnotes, first = 0;
     if (race_on != 3) {
         int b = bucket_of(r);
+        // A pool the CPU writes no more is never asked about (race_check), and its notes stayed for good: 3,000 to 20,800
+        // of them in 72 s of a race with MKW_FENCE_CUT (Rainbow Road, 24 karts, 30/12/2026).
+        if (bucket[b].n == bucket[b].c) notes_drop(&bucket[b], vk_sync_fence_done());
         v = &bucket[b].v, n = &bucket[b].n, c = &bucket[b].c, first = bucket[b].head;
     }
     for (int i = *n - 1; i >= first && i >= *n - 8; i--)
@@ -175,12 +189,7 @@ uint64_t race_check(const PoolRec *r, uint64_t a, uint64_t b, uint64_t sync, con
         return 0;
     }
     __typeof__(bucket[0]) *bk = &bucket[bucket_of(r)];
-    while (bk->head < bk->n && bk->v[bk->head].fence <= done) bk->head++;   // the finished ones go
-    if (bk->head == bk->n) bk->head = bk->n = 0;
-    else if (bk->head > 64 && bk->head * 2 > bk->n) {   // noted out of order (chunk threads): a done one may linger
-        memmove(bk->v, bk->v + bk->head, (size_t)(bk->n - bk->head) * sizeof *bk->v);
-        bk->n -= bk->head, bk->head = 0;
-    }
+    notes_drop(bk, done);
     for (int i = bk->head; i < bk->n; i++) {
         const RNote *n = &bk->v[i];
         if (n->r != r || n->fence <= done || n->fence >= sync || n->lo >= b || n->hi <= a) continue;
@@ -192,14 +201,14 @@ uint64_t race_check(const PoolRec *r, uint64_t a, uint64_t b, uint64_t sync, con
         uint64_t lo = n->lo > a ? n->lo : a, hi = n->hi < b ? n->hi : b, len = hi - lo;
         const uint8_t *s = r->smap + (lo - r->import_lo);
         if (race_on == 2 && old) {
-            if (memcmp(old + (lo - a), s, len)) r_hits++, wait = n->fence;
+            if (memcmp(old + (lo - a), s, len)) r_hits++, wait = n->fence, r_last_lo = n->lo, r_last_hi = n->hi;
             continue;
         }
         if (len > ctmp && !(tmp = realloc(tmp, ctmp = len))) rt_fatal("vk: out of memory (MKW_SHADOW_RACE)");
         if (old) memcpy(tmp, old + (lo - a), len);
         else mem_copy_out(tmp, lo, len);
         if (race_on == 2) {
-            if (memcmp(tmp, s, len)) r_hits++, wait = n->fence;
+            if (memcmp(tmp, s, len)) r_hits++, wait = n->fence, r_last_lo = n->lo, r_last_hi = n->hi;
             continue;
         }
         uint64_t diff = 0, first = UINT64_MAX, last = 0;
@@ -254,6 +263,9 @@ void race_log(uint64_t frame) {
     rt_log("mem: shadow race at frame %llu: %llu copies over ranges a running submission reads, %llu bytes changed; "
            "%d ranges noted; %llu copies waited for it, %.1f ms", (unsigned long long)frame, (unsigned long long)r_hits,
            (unsigned long long)r_bytes, live_notes(), (unsigned long long)r_waits, r_wait_ns / 1e6);
+    if (r_waits)
+        rt_log("mem: shadow race: the last such copy changed what was read at [%#llx, %#llx)", (unsigned long long)r_last_lo,
+               (unsigned long long)r_last_hi);
     r_hits = r_bytes = r_waits = r_wait_ns = 0;
     plat_mutex_unlock(&race_lock);
 }

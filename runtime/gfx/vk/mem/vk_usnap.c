@@ -870,10 +870,12 @@ int vk_usnap_find(uint64_t addr, uint64_t n, uint64_t align, VkDescriptorBufferI
         }
         p2_join();
     }
-    // Consecutive bindings mostly fall in the region found last (2.5 % of the replay went to the search, rt-z6).
-    static _Thread_local int last;   // per thread: MKW_REPLAY_PAR
-    int i = last < U.nreg && addr >= U.reg[last].lo && addr < U.reg[last].hi ? last : first_above(addr);
-    last = i;
+    // Consecutive bindings mostly fall in a region found before (2.5 % of the replay went to the search, rt-z6). One hint
+    // per 16 KiB of the address, not one in all: a draw's blocks lie in several regions, so its bindings took the one
+    // hint from each other, and the search was 3.5 % of the chunk threads' time (24 karts, Ryzen 7 5700X3D, 30/12/2026).
+    static _Thread_local int last[64];   // per thread: MKW_REPLAY_PAR
+    int *hint = &last[(addr >> 14 ^ addr >> 20) & 63], i = *hint;
+    if (i >= U.nreg || addr < U.reg[i].lo || addr >= U.reg[i].hi) *hint = i = first_above(addr);
     if (i >= U.nreg) return 0;
     const Reg *r = &U.reg[i];
     if (__atomic_load_n(&r->drop_at, __ATOMIC_ACQUIRE) <= vk_exec_op_pos() || addr < r->lo || addr + n > r->hi) return 0;
