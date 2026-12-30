@@ -21,6 +21,11 @@ void rec_drain(void);                 // waits until the recorder made every cal
 // suspend drains the part first and returns the state resume must restore; it does not end the replay part.
 int rec_suspend(void);
 void rec_resume(int saved);
+// MKW_REC_LOCAL: the same packets without a thread: a chunk thread (vk_exec_par.c) collects the commands of its command
+// buffer in a buffer of its own and makes the calls itself, some tens of draws at a time. local_end makes the rest.
+void rec_local_begin(VkCommandBuffer cb);
+void rec_local_end(void);
+void rec_local_sync(void);            // before a call on that command buffer that has no wrapper here
 struct PlatThread *vk_rec_thread(void);   // the thread "vk recorder" once started, else NULL (vk_place.c places it)
 void rec_stats_log(void);             // MKW_TRACE=perf: packets, bytes, drains and waits since the last call
 
