@@ -1,7 +1,8 @@
 // --probe-fsr4: AMD FSR 4 upscaling (MKW_TEMPORAL=fsr4) on synthetic frames, without the game. The device is made as
 // the game makes it (run it with MKW_TEMPORAL=fsr4: on Linux the start rule then enables what FSR 4's library needs),
 // FSR 4 is asked for through vk_tmp_fsr4_load, which logs the library's version list and the pick, and 12 frames go
-// through vk_tmp_fsr4_upscale, the code the game runs: 1280x720 to 2560x1440, a textured pattern moving by a known
+// through vk_tmp_fsr4_upscale, the code the game runs: 1280x720 to 2560x1440 (MKW_FSR4_PROBE_2160=1: 2560x1440 to
+// 3840x2160; a hash of the output tells whether two shader variants draw the same), a textured pattern moving by a known
 // vector with its motion vectors (render pixels, from this frame to the last), a depth ramp (0 near, 1 far) and the
 // runtime's jitter (Halton 2, 3; the picture moved by it, as vk_tmp_viewport moves the viewport). The last output is
 // read back. It fails, exit 1 with one line naming the check, on: FSR 4 not available here (the reason), a context or
@@ -25,10 +26,7 @@
 #include "vk_rec.h"
 #include "vk_temporal.h"
 
-#define RW 1280
-#define RH 720
-#define OW 2560
-#define OH 1440
+static int RW = 1280, RH = 720, OW = 2560, OH = 1440;   // MKW_FSR4_PROBE_2160=1: 2560x1440 to 3840x2160
 #define FRAMES 12
 #define FAIL(...) do { printf("probe-fsr4: FAILED: " __VA_ARGS__); printf("\n"); return 1; } while (0)
 #define CHECK(x) do { if (!(x)) FAIL("line %d: %s", __LINE__, #x); } while (0)
@@ -99,6 +97,7 @@ static int submit_wait(VkCtx *c, VkCommandBuffer cb, VkFence fence) {
 
 int probe_fsr4(void) {
     printf("probe-fsr4: MKW_TEMPORAL=%s at the device's creation\n", cfg_value("MKW_TEMPORAL"));
+    if (cfg_get("MKW_FSR4_PROBE_2160") && atoi(cfg_get("MKW_FSR4_PROBE_2160"))) RW = 2560, RH = 1440, OW = 3840, OH = 2160;
     CHECK(vk_init());
     VkCtx *c = vk_ctx();
     printf("probe-fsr4: %s, Vulkan validation %d\n", c->props.deviceName, c->validation);
@@ -272,6 +271,13 @@ int probe_fsr4(void) {
     printf("probe-fsr4: %dx%d -> %dx%d, %d frames: output mean %.4f (input %.4f), range %.4f..%.4f, "
            "mean error against the pattern %.5f, non-finite values %ld, validation errors %ld, %.2f ms a frame\n",
            RW, RH, OW, OH, FRAMES, mean, in_mean, lo, hi, err, bad, vk_validation_errors_total(), gpu_ms);
+    uint64_t hash = 0xcbf29ce484222325ull;   // the same for two builds of the shaders whose pictures are the same to the bit
+    for (size_t p = 0; p < (size_t)OW * OH; p++) {
+        uint64_t v;
+        memcpy(&v, out + p * 4, 8);
+        hash = (hash ^ v) * 0x100000001b3ull, hash ^= hash >> 29;
+    }
+    printf("probe-fsr4: the output's hash %016llx\n", (unsigned long long)hash);
     // MKW_FSR4_PROBE_OUT=<file.ppm>: --probe-fsr4 writes its last output there, to look at
     const char *path = cfg_get("MKW_FSR4_PROBE_OUT");
     if (path && *path) {
