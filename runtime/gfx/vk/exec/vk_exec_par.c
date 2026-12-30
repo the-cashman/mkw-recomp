@@ -198,6 +198,8 @@ static struct {
     // MKW_WALK_AHEAD (walker): the knob and this submission's; under lock: the prescan's result (1, -1 serial), the chunks
     // complete before the gate opened, the gate, the plan over and its result, a texture the walk asks the replay for
     int wa, wa_now, wa_scan, planned, gate, wa_done, wa_r;
+    int walk_tex;                     // MKW_WALK_TEX (default 1; "ab"): the walker refreshes targets that exist itself
+    uint64_t n_wtex, n_want;          // walker: those, and the ones it asked the replay thread for, since the perf line
     const tex_t *want;
     const VkTexImage *want_img;
     PlatCond served;
@@ -802,6 +804,8 @@ static const VkTexImage *walk_texture(const tex_t *t) {
     const VkTexImage *img;
     if (!P.wa_now) return vk_texture_get(t);
     if (!t || vk_texture_get_ready(t, &img)) return t ? img : NULL;
+    if (RT_KNOB_ON(P.walk_tex) && vk_texture_get_existing(t, &img)) return P.n_wtex++, img;
+    P.n_want++;
     plat_mutex_lock(&P.lock);
     P.want = t;
     plat_cond_broadcast(&P.finished);
@@ -1298,6 +1302,7 @@ static void chunk_record(int k, int t, int again) {
     vkEndCommandBuffer(c->cb);
     if (t) vk_exec_draw_timing_chunk();   // MKW_REPLAY_PAR_DRAW_TIMES: its stage times, apart from the replay thread's
     vk_mem_count_flush();   // MKW_COUNT_LOCAL: this chunk's census counts
+    vk_tmp_count_flush();   // and its scene draws
     vk_exec_cond_use(NULL, 0);
     vk_completion_defer(NULL);
     vk_exec_frame_cur = &vk_exec_frame_all;
@@ -1363,7 +1368,9 @@ static void take_chunks(int t, uint32_t gen) {
         int k = (int)(uint32_t)v;
         if (!chunk_wait(k, gen)) return;
         k = P.reverse ? P.nch - 1 - k : k < P.norder && P.order[k] < P.nch ? P.order[k] : k;
+        simtrace("kb", P.fence, (uint64_t)k, (uint64_t)t);   // MKW_SIMTRACE: thread t records chunk k
         chunk_record(k, t, 0);
+        simtrace("ke", P.fence, (uint64_t)k, (uint64_t)t);
         plat_mutex_lock(&P.lock);   // the replay thread may wait for this chunk to send it (send_ready)
         if (!k) P.ch0_rdy_ns += kern_now_ns() - P.t_job;
         __atomic_store_n(&P.ready[k], 1, __ATOMIC_RELEASE);
@@ -1472,6 +1479,7 @@ static void setup(void) {
     e = cfg_get("MKW_REPLAY_PAR_FRONT_DRAWS");
     P.front_draws = e && atoi(e) > 0 ? atoi(e) : FRONT_DRAWS;
     P.wa = rt_knob("WALK_AHEAD", "1");
+    P.walk_tex = rt_knob("WALK_TEX", "1");
     // draws of the serial head (with PIPE and threads); 0: none; "ab[:N]": N in the A blocks, none in the B blocks
     e = cfg_get("MKW_REPLAY_PAR_HEAD");
     P.head_ab = e && !strncmp(e, "ab", 2);
@@ -1906,11 +1914,13 @@ void vk_exec_par_log(void) {
         }
         if (o) rt_log("perf: replay chunks by index (ms recording @ ms ready after the job began / ops / draws):%s; "
                       "draws past a due in-pass cut held by a layered depth clear %llu", b, (unsigned long long)P.n_dchold);
-        rt_log("perf: walk breakdown per frame: prescan %.3f ms, precheck %.3f ms, plan %.3f ms (chunk_add %.3f, set_rt %.3f, usnap_join %.3f)",
+        rt_log("perf: walk breakdown per frame: prescan %.3f ms, precheck %.3f ms, plan %.3f ms (chunk_add %.3f, set_rt %.3f, usnap_join %.3f); targets "
+               "refreshed by the walk %.1f, asked of the replay thread %.1f (MKW_WALK_TEX)",
                (double)P.prescan_ns / 1e6 / (double)nf, (double)P.pre_ns / 1e6 / (double)nf,
                (double)P.plan_ns / 1e6 / (double)nf, (double)P.chunk_add_ns / 1e6 / (double)nf,
-               (double)P.set_rt_ns / 1e6 / (double)nf, (double)P.usnap_join_ns / 1e6 / (double)nf);
-        P.n_dchold = 0;
+               (double)P.set_rt_ns / 1e6 / (double)nf, (double)P.usnap_join_ns / 1e6 / (double)nf,
+               (double)P.n_wtex / (double)nf, (double)P.n_want / (double)nf);
+        P.n_dchold = P.n_wtex = P.n_want = 0;
     }
     if (P.mode && nf && (P.n_laycut || P.n_layagain))
         rt_log("perf: chunks begun between the layers of a depth image %.1f a submission, %llu recorded again as the one "

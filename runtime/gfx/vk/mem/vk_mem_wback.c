@@ -41,9 +41,47 @@ static PlatMutex sdone_lock = PLAT_MUTEX_INIT;    // after shadow_lock
 // The oldest pending write of [lo, hi): fences complete in order, so it is the one a write-back reports. -1: none.
 static int spend_oldest(uint64_t lo, uint64_t hi) {   // shadow_lock held
     int k = -1;
-    for (int i = 0; i < nspend; i++)
+    for (int i = spend_next(0, lo, hi); i < nspend; i = spend_next(i + 1, lo, hi))
         if (spend[i].lo == lo && spend[i].hi == hi && (k < 0 || spend[i].fence < spend[k].fence)) k = i;
     return k;
+}
+
+// The next pending write from index i on that overlaps [a, b), nspend when there is none. shadow_lock held.
+// Beside spend, sbox holds each range's ends in 512-byte steps (box, which keeps the order; past 2^40 they are all the
+// last step): 8 bytes a range in place of SRange's 96, and a loop the compiler makes a vector one. What it lets through is
+// asked of the range itself. Rainbow Road with 24 karts notes ~840 ranges a frame, ~4 KiB each, just before the first
+// part's sync, which asked for each of them twice whether another overlaps it: ~1.2 ms a frame of the replay thread for
+// 3 MiB of bases, the GPU waiting for that part (Ryzen 7 5700X3D, 30/12/2026).
+// MKW_SPEND_BOX (default 1; 0: each range itself, as before; "ab").
+typedef struct { int32_t lo[16], hi[16]; } SBox;
+static SBox *sbox;
+static int csbox;
+static int spend_box = -1;
+
+static int32_t box(uint64_t x) { return x >> 9 > INT32_MAX ? INT32_MAX : (int32_t)(x >> 9); }
+
+static void sbox_set(int i) {
+    while (csbox * 16 <= i) vk_mem_grow((void **)&sbox, &csbox, sizeof *sbox);
+    sbox[i / 16].lo[i % 16] = box(spend[i].lo), sbox[i / 16].hi[i % 16] = box(spend[i].hi);
+}
+
+int spend_next(int i, uint64_t a, uint64_t b) {
+    if (spend_box < 0) spend_box = rt_knob("SPEND_BOX", "1");
+    int on = RT_KNOB_ON(spend_box);
+    int32_t qa = box(a), qb = box(b);
+    while (i < nspend) {
+        int end = (i | 15) + 1;
+        if (on) {
+            const SBox *s = &sbox[i / 16];
+            int32_t hit = 0;   // (over all 16: those before i and past nspend only cost a look)
+            for (int k = 0; k < 16; k++) hit |= (s->lo[k] <= qb) & (s->hi[k] >= qa);
+            if (!hit) { i = end; continue; }
+        }
+        if (end > nspend) end = nspend;
+        for (; i < end; i++)
+            if (spend[i].lo < b && spend[i].hi > a) return i;
+    }
+    return nspend;
 }
 
 static void spend_remove(uint64_t lo, uint64_t hi) {   // shadow_lock held
@@ -53,7 +91,7 @@ static void spend_remove(uint64_t lo, uint64_t hi) {   // shadow_lock held
     free(spend[i].base);
     if (spend[i].lazy) lazy_free(spend[i].lazy);
     else free(spend[i].mbase);
-    spend[i] = spend[--nspend];
+    if (i != --nspend) spend[i] = spend[nspend], sbox_set(i);
 }
 
 // The recording threads note their writes under touch_lock only: under shadow_lock they waited for the early thread's
@@ -61,7 +99,7 @@ static void spend_remove(uint64_t lo, uint64_t hi) {   // shadow_lock held
 void spend_take_locked(void) {
     for (int i = 0; i < nsnew; i++) {
         if (nspend == cspend) vk_mem_grow((void **)&spend, &cspend, sizeof *spend);
-        spend[nspend++] = snew[i];
+        spend[nspend] = snew[i], sbox_set(nspend), nspend++;
         if (snew[i].merge) n_want++;
     }
     __atomic_store_n(&nsnew, 0, __ATOMIC_RELEASE);
@@ -98,8 +136,7 @@ int vk_mem_gpu_may_write(uint64_t addr, uint64_t size) {
     if (!shadow_live) return 1;   // imported pools: nothing tells
     plat_mutex_lock(&shadow_lock);
     sdone_drain();
-    int hit = 0;
-    for (int i = 0; i < nspend && !hit; i++) hit = spend[i].lo < addr + size && spend[i].hi > addr;
+    int hit = spend_next(0, addr, addr + size) < nspend;
     plat_mutex_unlock(&shadow_lock);
     return hit;
 }
@@ -294,12 +331,12 @@ int vk_mem_late_ready(uint64_t lo, uint64_t hi, uint64_t fence) {
     int ok = 1;
     plat_mutex_lock(&shadow_lock);
     sdone_drain();
-    for (int i = 0; i < nspend && ok; i++) {
+    for (int i = spend_next(0, lo, hi); i < nspend && ok; i = spend_next(i + 1, lo, hi)) {
         const SRange *e = &spend[i];
-        if (e->fence != fence || e->lo >= hi || e->hi <= lo) continue;
-        for (int j = 0; j < nspend && ok; j++) {
+        if (e->fence != fence) continue;
+        for (int j = spend_next(0, e->lo, e->hi); j < nspend && ok; j = spend_next(j + 1, e->lo, e->hi)) {
             const SRange *o = &spend[j];
-            if (o->fence >= fence || o->lo >= e->hi || o->hi <= e->lo) continue;
+            if (o->fence >= fence) continue;
             uint64_t a = o->lo > e->lo ? o->lo : e->lo, b = o->hi < e->hi ? o->hi : e->hi;
             ok = a >= o->dlo && b <= o->dhi;
         }
@@ -330,9 +367,9 @@ void vk_mem_late_send(const uint64_t (*r)[2], int n, uint64_t fence) {
 
 // shadow_lock held: fence's bytes of [lo, hi) into guest memory, their merge done; 0: a range over them has no base.
 static int wb_ahead(uint64_t lo, uint64_t hi, uint64_t fence) {
-    for (int i = 0; i < nspend; i++) {
+    for (int i = spend_next(0, lo, hi); i < nspend; i = spend_next(i + 1, lo, hi)) {
         SRange *e = &spend[i];
-        if (e->fence != fence || e->lo >= hi || e->hi <= lo) continue;
+        if (e->fence != fence) continue;
         if (!e->pool || !e->mbase || e->part == S_LATE) return 0;
         uint64_t a = e->lo > lo ? e->lo : lo, b = e->hi < hi ? e->hi : hi;
         const uint8_t *s = e->pool->smap + (a - e->pool->import_lo);
