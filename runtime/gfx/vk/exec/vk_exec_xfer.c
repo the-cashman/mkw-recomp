@@ -80,8 +80,9 @@ static void note_gpu_write(VkExec *ex, uint64_t addr, uint64_t size) {
     Range *r = malloc(sizeof *r);
     if (!r) rt_fatal("vk: out of memory");
     *r = (Range){addr, size};
+    if (vk_exec_tail) vk_sync_cut_cancel();   // MKW_FENCE_CUT: the game may read what comes after the cut
     vk_mem_gpu_pending(addr, size);
-    vk_completion_add(ex->fence, guest_written_cb, r);
+    vk_completion_add_game(ex->fence, guest_written_cb, r);
 }
 
 typedef struct { volatile uint32_t *val; uint32_t mode, value; } EventWrite;
@@ -126,7 +127,7 @@ static void counter_cb(void *arg) {
     ReportCb *r = arg;
     if (!nvn_report_at_submit()) write_counter(r->addr, 0);   // written at the submit instead (nvn_api_cmd.c)
     else if (r->g) {
-        uint64_t now = rt_ticks(), *ts = (uint64_t *)(uintptr_t)(r->addr + 8);
+        uint64_t now = rt_ticks() + vk_sync_cut_rest_ns() * RT_TICK_HZ / 1000000000ull, *ts = (uint64_t *)(uintptr_t)(r->addr + 8);
         plat_mutex_lock(&pending_lock);
         uint64_t last = r->g->last;
         int done = !--r->g->refs;
@@ -285,7 +286,8 @@ static void oq_segment(VkExec *ex, uint64_t addr, int reset) {
     s->addr = addr, s->reset = reset, s->lost = oq_lost, s->n = oq_nseg;
     memcpy(s->q, oq_seg, sizeof *s->q * oq_nseg);
     oq_nseg = 0, oq_lost = 0;
-    vk_completion_add(ex->fence, oq_cb, s);
+    if (vk_exec_tail) vk_sync_cut_cancel();
+    vk_completion_add_game(ex->fence, oq_cb, s);
 }
 
 static void reset_counter(VkExec *ex, const p_reset_counter *p) {
@@ -316,7 +318,7 @@ static void signal_event(VkExec *ex, const p_signal_event *p) {
     EventWrite *e = malloc(sizeof *e);
     if (!e) rt_fatal("vk: out of memory");
     *e = (EventWrite){p->val, p->mode, p->value};
-    vk_completion_add(ex->fence, event_cb, e);
+    vk_completion_add_game(ex->fence, event_cb, e);
 }
 
 static void report_counter(VkExec *ex, const p_report_counter *p) {
@@ -349,7 +351,7 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
             r->g->refs++;
             if (r->ts > r->g->last) r->g->last = r->ts;
         }
-        vk_completion_add(ex->fence, counter_cb, r);
+        vk_completion_add_game(ex->fence, counter_cb, r);
     }
     pending[pending_head++ % PENDING] = (typeof(pending[0])){p->addr, ex->fence, samples};
     plat_mutex_unlock(&pending_lock);
@@ -359,7 +361,7 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
 
 // 1: *v read, 0: not readable, 2: a samples-passed report not done yet (unknown)
 static int counter_word(uint64_t addr, uint64_t *v) {
-    uint64_t done = vk_sync_fence_done();
+    uint64_t done = vk_sync_game_done();   // (a report's callback is one of the game's side effects)
     for (unsigned k = 1; k <= PENDING; k++) {   // newest first: the last report to addr decides
         unsigned i = (pending_head - k) % PENDING;
         if (pending[i].addr == addr && pending[i].fence > done) return *v = 0, pending[i].unknown ? 2 : 1;
