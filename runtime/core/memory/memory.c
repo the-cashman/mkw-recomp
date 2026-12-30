@@ -126,6 +126,35 @@ void mem_thaw(uint64_t a, uint64_t n) {
     plat_mutex_unlock(&frz_lock);
 }
 
+// mem_thaw for a write-back about to write scattered pages itself (vk_mem_merge.c, MKW_WB_BATCH): page k from base for
+// each bit k < n set. No lock when none is trapped nor its region frozen; else one hold of it and one protection call
+// for each run of pages. A trap set again after this (the next submit's watch) faults and is lifted, as after mem_thaw.
+void mem_thaw_pages(uint64_t base, const uint64_t *bits, uint64_t n) {
+    if (!n || base >= RT_ADDRESS_LIMIT) return;
+    mem_commit_range(base, n * PAGE);
+    if (base + n * PAGE > RT_ADDRESS_LIMIT) n = (RT_ADDRESS_LIMIT - base) / PAGE;
+#define SET(k) (bits[(k) / 64] >> ((k) % 64) & 1)
+    uint64_t k = 0;
+    while (k < n && !(SET(k) && (mem_frozen(base + k * PAGE) ||
+                                 (trapped && __atomic_load_n(&trapped[base / PAGE + k], __ATOMIC_ACQUIRE))))) k++;
+    if (k == n) return;
+    plat_mutex_lock(&frz_lock);
+    while (k < n) {
+        if (!SET(k)) { k++; continue; }
+        uint64_t p = base + k * PAGE;
+        if (mem_frozen(p)) thaw_locked(p >> FRZ_SHIFT, 2);
+        uint8_t t = trapped ? trapped[p / PAGE] : 0;
+        uint64_t e = k + 1;   // the run with the same trap, in one region
+        while (e < n && SET(e) && trapped && trapped[base / PAGE + e] == t && (base + e * PAGE) >> FRZ_SHIFT == p >> FRZ_SHIFT) e++;
+        if (t == 2) mem_early_release_run_locked(p, e - k);
+        else if (t == 3) mem_base_fill_run_locked(p, e - k);
+        else if (t) untrap_range_locked(p, (e - k) * PAGE);
+        k = e;
+    }
+#undef SET
+    plat_mutex_unlock(&frz_lock);
+}
+
 // frz_lock held exclusively. Makes the committed pages of region r read-only when every one of them is read-write;
 // reserved holes (heap pages given back) stay as they are, and thaw_locked finds the read-only runs again.
 static int freeze_locked(uint64_t r) {
