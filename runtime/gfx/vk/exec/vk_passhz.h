@@ -8,6 +8,7 @@ typedef struct { VkImage image; uint32_t l0, l1, a0, a1, bound; } PhRange;
 
 int ph_mode(void);
 void ph_log(void);
+const char *ph_why(void);
 extern _Thread_local uint32_t ph_gen;
 void ph_new_cb(void);
 void ph_barrier(const VkExec *ex);

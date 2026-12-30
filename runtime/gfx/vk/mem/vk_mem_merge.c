@@ -219,6 +219,17 @@ static inline void run_add(RunOut *o, uint64_t a, uint64_t b) {
     o->re = b;
 }
 
+// The runs of the bytes m names (a bit each) from offset x on.
+static inline void runs_add(RunOut *o, uint64_t x, uint64_t m) {
+    while (m) {
+        unsigned a = (unsigned)__builtin_ctzll(m);
+        uint64_t rest = ~(m >> a);   // a < 64; zero only when every bit from 0 on is set
+        unsigned len = rest ? (unsigned)__builtin_ctzll(rest) : 64;
+        run_add(o, x + a, x + a + len);
+        m = a + len >= 64 ? 0 : m & ~0ull << (a + len);
+    }
+}
+
 // The same write-back as merge_back_bytes, guest page by guest page: a page equal to its base is one memcmp; in one
 // that is not, a mask of the bytes the GPU changed per 64-byte block (and, with cw, of those where guest memory is still
 // at the base, read once for the rest of the page) gives the runs to copy, gathered across blocks and pages into one
@@ -230,9 +241,10 @@ static inline void run_add(RunOut *o, uint64_t a, uint64_t b) {
 // ms a frame, the 4-64 KiB ones 88-90 -> 38-45 ms per 60 frames; the fence's waiters released 1.02 ms sooner after the
 // GPU, the frame -0.52 ms (there at the 60 fps cap: B's median 16.8-16.9 ms). Left: 1-4 MiB ranges the GPU did not
 // change, ~30 ms per 60 frames of memcmp at memory speed.
-static void merge_back_runs(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy, int cw,
-                            MergeStat *st) {
-    RunOut o = {.addr = addr, .thawed = addr, .s = s};
+// thawed: guest memory below this address is writable already (~0: all of it, merge_back_batched).
+static void merge_runs(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy, int cw,
+                       uint64_t thawed, MergeStat *st) {
+    RunOut o = {.addr = addr, .thawed = thawed, .s = s};
     uint64_t lo = ~0ull, hi = 0, gpu = 0;
     uint8_t g[4096];   // guest memory over [gx, pend), with cw
     uint8_t tmp[4096];
@@ -247,7 +259,11 @@ static void merge_back_runs(uint64_t addr, uint64_t size, const uint8_t *s, cons
         }
         if (!memcmp(s + i, b + i, pend - i)) { i = pend; continue; }
         uint64_t gx = pend;   // guest memory read from gx (none yet)
+        // MKW_FENCE_EARLY: a page the next submission's watch may be on takes its bytes in one go (mem_early_put)
+        uint64_t mk[64];
+        int put = __atomic_load_n(&mem_fence_early, __ATOMIC_ACQUIRE);
         for (uint64_t x = i; x < pend; x += 64) {
+            if (put) mk[(x - i) / 64] = 0;
             uint64_t n = pend - x < 64 ? pend - x : 64;
             uint64_t m = ne_mask(s + x, b + x, n);
             if (!m) continue;
@@ -257,18 +273,24 @@ static void merge_back_runs(uint64_t addr, uint64_t size, const uint8_t *s, cons
                 if (gx == pend) gx = x, mem_copy_out(g, addr + x, pend - x);
                 m &= ~ne_mask(g + (x - gx), b + x, n);   // the CPU's bytes stay
             }
-            while (m) {
-                unsigned a = (unsigned)__builtin_ctzll(m);
-                uint64_t rest = ~(m >> a);   // a < 64; zero only when every bit from 0 on is set
-                unsigned len = rest ? (unsigned)__builtin_ctzll(rest) : 64;
-                run_add(&o, x + a, x + a + len);
-                m = a + len >= 64 ? 0 : m & ~0ull << (a + len);
-            }
+            if (put) mk[(x - i) / 64] = m;
+            else runs_add(&o, x, m);
+        }
+        if (put) {
+            if (mem_early_put(addr + i, s + i, pend - i, mk))
+                for (uint64_t x = i; x < pend; x += 64) o.copied += (uint64_t)__builtin_popcountll(mk[(x - i) / 64]);
+            else
+                for (uint64_t x = i; x < pend; x += 64) runs_add(&o, x, mk[(x - i) / 64]);
         }
         i = pend;
     }
     run_flush(&o);
     *st = (MergeStat){lo, hi, gpu, o.copied};
+}
+
+static void merge_back_runs(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy, int cw,
+                            MergeStat *st) {
+    merge_runs(addr, size, s, base, lazy, cw, addr, st);
 }
 
 // MKW_WB_PAR (vk_wb_par.c): a large range in slices cut at multiples of SLICE of the guest address, each
@@ -305,6 +327,88 @@ static int merge_back_sliced(uint64_t addr, uint64_t size, const uint8_t *s, con
     return 1;
 }
 
+// MKW_WB_BATCH (default 1; 0 as before; "ab"): the same write-back in three steps. merge_back_runs lifts the protection
+// of each page it writes on its own (mem_thaw: an early-read watch, a lazy base), a system call of ~7 us under frz_lock:
+// 128 of one page each a frame of a 24-kart Grand Prix, up to 250 more where the GPU rewrites the big ranges, 0.97 ms
+// of protection calls that the five threads of MKW_WB_PAR took turns at, with 174 futex wake-ups a frame between them,
+// while the game waited for the fence (30/12/2026). The pages make ~16 runs. So first the pages the GPU changed are
+// found, and the bases of those a lazy base still traps go to its buffer, as the trap's hook would put them; then the
+// range is made writable, a call a run; then those pages are written, without a lock. A page the GPU left alone needs
+// nothing more: what the CPU writes there after the first step stays, as it did. What the CPU writes in a changed page
+// between the steps is told apart against the base when the page is written, as before.
+typedef struct {
+    uint64_t addr, size;
+    const uint8_t *s, *base;
+    LazyBase *lazy;
+    int cw, n;
+    uint64_t chg[((MERGE_MAX >> 12) + 64) / 64 + 1];   // bit per guest page from addr's: the GPU changed it
+    uint64_t off[66];
+    MergeStat st[65];
+} BatchJob;
+
+static void batch_scan(void *ctx, int i) {
+    BatchJob *j = ctx;
+    uint8_t tmp[4096];
+    for (uint64_t o = j->off[i], e; o < j->off[i + 1]; o = e) {
+        e = ((j->addr + o) & ~0xfffull) + 0x1000 - j->addr;
+        if (e > j->off[i + 1]) e = j->off[i + 1];
+        int r = j->lazy ? lazy_page_base(j->lazy, j->addr + o, j->s + o, e - o, tmp) : 1;
+        if (!r || (r == 1 && !memcmp(j->s + o, j->base + o, e - o))) continue;
+        if (r == 2) lazy_materialize(j->lazy, j->addr + o, j->addr + e);
+        uint64_t k = ((j->addr + o) >> 12) - (j->addr >> 12);
+        __atomic_fetch_or(&j->chg[k / 64], 1ull << (k % 64), __ATOMIC_RELAXED);   // slices may share a word
+    }
+}
+
+static void batch_write(void *ctx, int i) {
+    BatchJob *j = ctx;
+    MergeStat *t = &j->st[i];
+    *t = (MergeStat){~0ull, 0, 0, 0};
+    for (uint64_t o = j->off[i], e; o < j->off[i + 1]; o = e) {   // a run of changed pages at a time
+        uint64_t k = ((j->addr + o) >> 12) - (j->addr >> 12);
+        int c = (int)(j->chg[k / 64] >> (k % 64) & 1);
+        e = o;
+        do {
+            e = ((j->addr + e) & ~0xfffull) + 0x1000 - j->addr, k++;
+        } while (e < j->off[i + 1] && (int)(j->chg[k / 64] >> (k % 64) & 1) == c);
+        if (e > j->off[i + 1]) e = j->off[i + 1];
+        if (!c) continue;
+        MergeStat one;
+        merge_runs(j->addr + o, e - o, j->s + o, j->base + o, NULL, j->cw, ~0ull, &one);
+        if (one.gpu && o + one.lo < t->lo) t->lo = o + one.lo;
+        if (one.gpu && o + one.hi > t->hi) t->hi = o + one.hi;
+        t->gpu += one.gpu, t->copied += one.copied;
+    }
+}
+
+static int merge_back_batched(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy, int cw,
+                              MergeStat *st) {
+    if (!size || size > MERGE_MAX || (lazy && lazy_check(lazy))) return 0;   // MKW_LAZY_BASE_CHECK compares page by page
+    if (__atomic_load_n(&mem_fence_early, __ATOMIC_ACQUIRE)) return 0;   // MKW_FENCE_EARLY: the next submit's watch may be on
+    BatchJob j;
+    j.addr = addr, j.size = size, j.s = s, j.base = base, j.lazy = lazy, j.cw = cw, j.n = 0;
+    memset(j.chg, 0, sizeof j.chg);
+    int par = size >= SLICE_MIN && !vk_wb_par_inside() && vk_wb_par_threads() > 0;
+    for (uint64_t o = 0; o < size; o = par ? ((addr + o) / SLICE + 1) * SLICE - addr : size) j.off[j.n++] = o;
+    j.off[j.n] = size;
+    if (par) vk_wb_par(j.n, batch_scan, &j);
+    else batch_scan(&j, 0);
+    *st = (MergeStat){~0ull, 0, 0, 0};
+    uint64_t any = 0;
+    for (size_t i = 0; i < sizeof j.chg / sizeof *j.chg; i++) any |= j.chg[i];
+    if (!any) return 1;
+    if (lazy) lazy_release(lazy);
+    mem_thaw_pages(addr & ~0xfffull, j.chg, ((addr + size - 1) >> 12) - (addr >> 12) + 1);
+    if (par) vk_wb_par(j.n, batch_write, &j);
+    else batch_write(&j, 0);
+    for (int i = 0; i < j.n; i++) {
+        if (j.st[i].gpu && j.st[i].lo < st->lo) st->lo = j.st[i].lo;
+        if (j.st[i].gpu && j.st[i].hi > st->hi) st->hi = j.st[i].hi;
+        st->gpu += j.st[i].gpu, st->copied += j.st[i].copied;
+    }
+    return 1;
+}
+
 // MKW_MERGE_SIMD (default 1; "ab"): merge_back_runs; 0: merge_back_bytes. Returns the bytes copied.
 uint64_t merge_back(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy) {
     static int simd = -1;
@@ -312,10 +416,21 @@ uint64_t merge_back(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_
     if (wbc_on < 0) wbc_on = rt_knob("WB_CENSUS", "0");
     uint64_t t0 = wbc_on > 0 ? qpc() : 0;
     MergeStat st;
-    if (RT_KNOB_ON(simd) && merge_back_sliced(addr, size, s, base, lazy, cpu_wins(), &st)) {}
+    static int batch = -1;
+    if (batch < 0) {
+        batch = rt_knob("WB_BATCH", "1");
+        rt_log("mem: write-backs lift page protections by runs of pages%s (MKW_WB_BATCH%s)",
+               batch == 2 ? " in the B blocks" : "", batch ? "" : ": off");
+    }
+    if (RT_KNOB_ON(simd) && RT_KNOB_ON(batch) && merge_back_batched(addr, size, s, base, lazy, cpu_wins(), &st)) {}
+    else if (RT_KNOB_ON(simd) && merge_back_sliced(addr, size, s, base, lazy, cpu_wins(), &st)) {}
     else if (RT_KNOB_ON(simd)) merge_back_runs(addr, size, s, base, lazy, cpu_wins(), &st);
     else merge_back_bytes(addr, size, s, base, lazy, cpu_wins(), &st);
     if (wbc_on > 0) wbc_note(addr, size, st.lo, st.hi, st.gpu, st.gpu - st.copied, qpc() - t0);
+    if (mem_early_logging())   // MKW_EARLY_LOG
+        rt_log("elog wb %llu %#llx+%#llx changed %#llx-%#llx gpu %llu copied %llu", (unsigned long long)kern_now_ns(),
+               (unsigned long long)addr, (unsigned long long)size, (unsigned long long)(st.gpu ? st.lo : 0),
+               (unsigned long long)st.hi, (unsigned long long)st.gpu, (unsigned long long)st.copied);
     return st.copied;
 }
 

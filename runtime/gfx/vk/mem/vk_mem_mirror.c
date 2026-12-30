@@ -110,7 +110,12 @@ static int mm_active, mm_inited;       // replay: this submission's write-backs 
 // guest memory through the shadow's own merge (vk_mem_merge.c), which keeps the CPU's bytes: with the merge on every
 // pool, a Linux race (shadows) counted none kept by it (MKW_MIRROR_MERGE_CENSUS, wm1 20/11/2026), and it cost +0.2-0.3
 // ms of GPU a frame over the copy (MKW_MIRROR_MERGE_TIME, wab5/wab5i). MKW_MIRROR_MERGE_ALL=1 merges those too.
-static int merged(const PoolRec *r) { return mm_active && (!r->smap || mmerge_all); }
+// With the game ahead of the GPU (MKW_EARLY_PART) every pool is merged by default: a whole-range copy at the submission's
+// end would put the mirror's older bytes over what the CPU wrote since for the next frame, and only a merge can go with
+// an earlier part (vk_mem_mirror_early).
+static int mm_all;                     // replay: mmerge_all for this submission
+static int merged(const PoolRec *r) { return mm_active && (!r->smap || mm_all); }
+static _Thread_local uint64_t took_lo, took_hi;   // vk_mem_mirror_took
 static uint32_t mepoch;                // replay: its write-watch snapshot epoch (vk_texture_epoch)
 typedef struct { PoolRec *r; uint64_t off, size; } MRange;
 // The replay's chunks record on several threads (MKW_REPLAY_PAR): mirror creation and pend swaps go under use_lock;
@@ -511,12 +516,15 @@ void vk_mem_mirror_queries(uint64_t *pre, uint64_t *sync) {
 
 void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size) {
     PoolRec *r = sp->pool;
+    took_lo = took_hi = 0;
     if (!r || r->mstate != MS_ON || sp->buffer != r->mbuf || !size) return;
     plat_mutex_lock(&use_lock);
     range_add(&wbl, &nwbl, &cwbl, r, sp->offset, size);
-    if (merged(r)) mmerge_note(r, sp->offset, size);
+    if (merged(r)) mmerge_note(r, sp->offset, size), took_lo = r->import_lo + sp->offset, took_hi = took_lo + size;
     plat_mutex_unlock(&use_lock);
 }
+
+int vk_mem_mirror_took(uint64_t addr, uint64_t size) { return addr >= took_lo && addr + size <= took_hi; }
 
 void nvn_pool_flushed(const pool_t *p, uint64_t off, uint64_t size) {
     if (!vk_mirror_on || !size || !p->mem) return;
@@ -551,6 +559,7 @@ void vk_mem_mirror_begin(void) {
     uint64_t t0 = qpc();
     if (!mm_inited) mm_inited = 1, mmerge_init(vk_ctx());
     mm_active = mmerge_ready();
+    mm_all = RT_KNOB_ON(mmerge_all);
     uint32_t prev = msub;
     msub = msub + 1 ? msub + 1 : 1;
     __atomic_add_fetch(&mirror_gen, 1, __ATOMIC_RELEASE);
@@ -794,11 +803,19 @@ int vk_mem_mirror_end(VkCommandBuffer cb, uint64_t fence) {
     return rec;
 }
 
-// A shadowed pool writes back through its shadow at the fence (vk_mem_wback.c), and with the merge off a mirror is
-// copied whole at the submission's end: neither has a part's write-back, so no page is final early. In import mode the
-// GPU writes guest memory itself.
+// With the merge off a mirror is copied whole at the submission's end, so no page is final early. A shadowed pool's
+// merge reaches its shadow with the part; the reader then takes the page's bytes from there (vk_mem_wb_page), so the
+// ranges' bases are taken now, once the earlier submissions' write-backs over them ran (vk_mem_late_ready; else the
+// next part asks again). In import mode the GPU writes guest memory itself.
 int vk_mem_mirror_early(VkCommandBuffer cb, uint64_t *pages, int n, uint64_t fence, uint64_t ops) {
-    if (shadow_live) return 0;
+    if (shadow_live) {
+        if (!vk_mirror_on || !mm_active || !mm_all) return 0;
+        n = mmerge_early(cb, pages, n, fence, ops);
+        const uint64_t (*rg)[2];
+        int k = mmerge_early_ranges(&rg);
+        if (n) vk_mem_late_send(rg, k, fence);
+        return n;
+    }
     if (!vk_mirror_on) {
         int keep = 0;
         for (int i = 0; i < n; i++)

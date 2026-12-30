@@ -61,14 +61,19 @@ static void frame_log(uint64_t frame);
 static uint8_t *mark;
 static uint64_t cmark;
 
+// MKW_FENCE_CUT without MKW_FENCE_EARLY: the game only runs beside what comes after a submission's cut (vk_exec_tail), so
+// only those reads are noted, on the replay thread; everything before it is done when the game goes on.
+static int tail_only;
+
 int race_level(void) {
     if (race_on < 0) {
         const char *e = cfg_get("MKW_SHADOW_RACE"), *fe = cfg_get("MKW_FENCE_EARLY"), *g = cfg_get("MKW_FENCE_EARLY_GUARD");
         race_on = e && !strcmp(e, "frame") ? 3 : e && *e && strcmp(e, "0") ? 1
-                  : fe && *fe && strcmp(fe, "0") && (!g || atoi(g) == 2) ? 2 : 0;
+                  : ((fe && *fe && strcmp(fe, "0")) || rt_knob("FENCE_CUT", "0")) && (!g || atoi(g) == 2) ? 2 : 0;
+        tail_only = race_on == 2 && !(fe && *fe && strcmp(fe, "0"));
         if (race_on == 3) rt_log("mem: shadow copies over ranges the frames before read are counted (MKW_SHADOW_RACE=frame)");
         if (race_on == 1) rt_log("mem: shadow copies over ranges a running submission reads are logged (MKW_SHADOW_RACE)");
-        if (race_on == 2) rt_log("mem: shadow copies over ranges a running submission reads wait for it while fences end early (MKW_FENCE_EARLY)");
+        if (race_on == 2) rt_log("mem: shadow copies over ranges a running submission reads wait for it while fences end early (MKW_FENCE_EARLY, MKW_FENCE_CUT)");
     }
     return race_on;
 }
@@ -76,7 +81,7 @@ int race_level(void) {
 // shadow_lock held: race_check found the copy changes bytes that fence, not done, reads; with fences ending early, the
 // copy waits for its GPU work (the timeline itself: done also waits for write-backs, which may need shadow_lock).
 void race_wait(uint64_t fence) {
-    if (!fence || !mem_fence_early) return;
+    if (!fence || race_on != 2) return;
     uint64_t t0 = kern_now_ns();
     VkCtx *c = vk_ctx();
     VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
@@ -87,6 +92,7 @@ void race_wait(uint64_t fence) {
 
 // Recording thread, at a resolve of shadow pool r.
 void race_note(const PoolRec *r, uint64_t lo, uint64_t hi) {
+    if (tail_only && !vk_exec_tail) return;
     uint64_t f = vk_exec_recording_fence();
     if (!f || hi <= lo) return;
     plat_mutex_lock(&race_lock);

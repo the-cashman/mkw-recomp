@@ -264,6 +264,7 @@ void gfx_vsync_bind_counter(volatile int32_t *counter);  // host-side stand-in f
 unsigned gfx_window_focus_messages(void);          // focus changes the window thread passed to oe_set_focus
 void gfx_window_release_vk(void);                  // vk_shutdown calls it first: destroys swapchain, surface, present objects
 long vk_validation_errors_total(void);             // validation errors since the first vk_init, across vk_shutdown
+void vk_exit_idle(void);                      // vk_device.c: the process ends: the GPU finishes, its clocks are let go
 
 // ---- memory and textures (vk_memory.c, vk_texture.c)
 // Guest or host threads; every call needs vk_init(). The first nine have the GfxBackend signatures of gfx.h; vk_backend.c builds
@@ -406,7 +407,8 @@ void vk_sync_split_cover(uint64_t ops);   // the next part's commands hold its s
 // Shadow storage (vk_memory.c): vk_sync.c calls vk_mem_shadow_sync right before each submit; the replay notes every GPU
 // write into CPU-visible memory at record time (vk_mem_gpu_pending) and reports it at the fence with vk_gpu_written,
 // which copies the bytes back into guest memory before telling the texture cache (vk_guest_written).
-void vk_mem_shadow_sync(uint64_t fence);   // fence: the submission it is for (later parts skip pools synced for it)
+void vk_mem_shadow_sync(uint64_t fence, int last);   // fence: the submission it is for (later parts skip pools synced
+                                                     // for it); last: its last part
 void vk_mem_shadow_ahead(uint64_t fence);  // MKW_SHADOW_AHEAD: a large submission begins: the last one's pools are synced early
 void vk_mem_shadow_part(int on);           // the syncs until 0 leave the pools only expected so far (more parts follow)
 extern uint64_t vk_replay_submit;          // the submit number the replay thread is recording (vk_mem_capture.c)
@@ -800,6 +802,8 @@ void vk_texture_storage_census_log(void);   // how many images were ever bound a
 uint64_t vk_texture_last_write(const tex_t *t);    // timeline value of the newest submission recorded to write it; 0: none
 size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint64_t row, uint64_t img);   // bytes ReadTexels spans; 0 for a bad region
 int vk_texture_small_dirty(void);                   // a small or pitch mirrored target holds GPU texels its storage lacks
+int vk_texture_wb_prerecord(VkCommandBuffer cb, uint64_t fence, int cut);   // MKW_TEX_WB_PRE: their copies, at a submission's end or cut
+uint64_t vk_texture_small_fence(uint64_t fence);   // the newest work up to fence such a target waits for, 0 none
 void vk_texture_write_back_small(uint64_t fence);   // writes those rendered by work up to fence back to storage
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written);   // vk_dump
 int vk_texture_slot_swz(int id, uint8_t swz[4]);    // vk_dump: swizzle of the descriptor in slot id
@@ -855,8 +859,20 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n);   // records with vk_ex
 uint64_t vk_sync_reserve(void);            // asynchronous replay: the value the next queued submission signals
 int vk_sync_fence_wait(uint64_t value, uint64_t timeout_ns);   // 1 when done; 0 on timeout or a value never submitted
 uint64_t vk_sync_fence_done(void);         // highest done value
+// The same for what the game waits for: ahead of done while a submission cut before the temporal upscaler finishes
+// (MKW_FENCE_CUT, vk_exec.c vk_exec_fence_cut). What the GPU still reads or draws after the cut goes by done.
+int vk_sync_game_wait(uint64_t value, uint64_t timeout_ns);
+uint64_t vk_sync_game_done(void);
+uint64_t vk_sync_game_submit(const uint64_t *handles, int n);   // vk_sync_submit for a submission of the game
+VkCommandBuffer vk_sync_cut(void);         // vk_sync_split whose part ends what the game waits for
+void vk_sync_cut_cancel(void);             // the submission being recorded: it does not, after all
+uint64_t vk_sync_cut_rest_ns(void);        // in a side effect run at a cut: how long the GPU's rest took the last time
+extern int vk_exec_tail;                   // replay thread: recording what comes after the cut
 uint64_t vk_sync_fence_queued(void);       // newest value with a part on the GPU queue
-uint64_t vk_mem_wb_need_take(uint64_t fence);   // MKW_WB_ORDER: the earlier value whose write-back the part waits for
+uint64_t vk_mem_wb_need_take(uint64_t fence, int last);   // MKW_WB_ORDER: the earlier value whose write-back the part
+                                                         // waits for; last: the merges of the submission's mirrors too
+void vk_mem_late_send(const uint64_t (*r)[2], int n, uint64_t fence);   // those merges, n guest ranges, go with it
+int vk_mem_wb_page(uint64_t page, uint64_t fence);   // MKW_EARLY_PART: the page as fence's part left it, to the game
 // vk_timeline.c (MKW_TRACE_TL=1, a measurement): each frame's submissions on one clock, a line every 600 frames.
 int vk_tl_on(void);
 void vk_tl_sub(uint64_t f);                              // the game submitted value f (under the replay queue lock)
@@ -900,15 +916,21 @@ void vk_pt_submit_end(VkCommandBuffer cb, uint64_t fence);
 void vk_pt_frame(uint64_t frame);                    // at a present: the log line every 600
 void vk_pt_flush(uint64_t frame, uint64_t frames);   // the line now, over that many frames (end of a replay)
 int vk_pt_enabled(void);                             // vk_pt_on's answer without starting it
+int vk_pt_listing(void);                             // MKW_PASS_TIMING=list: marks carry labels
+void vk_pt_label(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // of the next mark
 int vk_pt_draw_mode(void);                           // MKW_PASS_TIMING=draw: marks per draw, summed by program pair
 void vk_pt_draw(VkCommandBuffer cb, const GfxShader *a, const GfxShader *b);   // before a draw or dispatch, any place
 // Runs fn(arg) on the completion thread once fence is done on the GPU (event writes, counter reports, sync state).
 // Callbacks run in the order they were added, after those of earlier values; a value already done runs at once there.
 void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg);
+// A side effect the game sees once its fence wait ends (write-backs, events, reports), in a queue of their own: with a
+// cut (MKW_FENCE_CUT) they run when the submission's part before it is done, the others when all of it is.
+void vk_completion_add_game(uint64_t fence, void (*fn)(void *), void *arg);
 // MKW_REPLAY_PAR: while a list is set on a thread, its vk_completion_add calls go to the list instead, so the chunks
 // recorded on several threads hand their callbacks to the queue in op order (the caller adds each entry afterwards).
-typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } VkCompletionEnt;
+typedef struct { uint64_t fence; void (*fn)(void *); void *arg; int game; } VkCompletionEnt;
 typedef struct { VkCompletionEnt *e; int n, cap; } VkCompletionList;
+void vk_completion_ent(VkCompletionEnt e);
 void vk_completion_defer(VkCompletionList *l);   // NULL: add at once again
 // gfx_vulkan_backend (vk_backend.c): presents go to a present thread and run after the submissions made before them.
 void rdoc_init(void);                     // runtime/rdoc.c: MKW_RDOC debug capture; before vkCreateInstance

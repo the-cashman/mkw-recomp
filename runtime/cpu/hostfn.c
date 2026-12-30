@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "gamelib_b.h"
 #include "host.h"
 #include "prof.h"
 #include "platform/platform.h"
@@ -352,7 +353,10 @@ void hostfn_seal(void) {
     rt_register_host(RT_RET_HOST, return_sentinel);
     rt_patch_hosts();
     sealed = 1;
-    int n = rt_linked_modules(mods, 16);
+    int n = rt_linked_modules(mods, 16), k = rt_gamelib_others();
+    static RtModule others[GAMELIB_MAX_B][MAX_MODULES_B];
+    for (int i = 0; i < k; i++) rt_linked_modules_b(i, others[i], MAX_MODULES_B);
+    rt_dispatch_others(k, others);
     rt_dispatch_init(mods, n);
 }
 

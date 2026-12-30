@@ -1258,7 +1258,12 @@ static void chunk_record(int k, int t, int again) {
     int seg = vk_exec_seg_mode(), seg_wait = 0;   // MKW_SEG: ops left of a stretch found not to be a segment
     const op_hdr *seg_next = NULL;                // MKW_SEG: where the last segment ended: the next one may begin there
     while (ops-- && vk_exec_settle(&p, P.handles, P.n)) {
-        const op_hdr *h = p.h;
+        const op_hdr *h = p.h, *next;
+        int run = h->op == OP_DRAW_MESH ? vk_exec_mesh_run(ex, h, ops + 1, &next) : 0;   // MKW_MESH_BATCH
+        if (run) {
+            p.h = next, ops -= (uint64_t)run - 1;
+            continue;
+        }
         if (seg_wait) {
             seg_wait--;
         } else if (seg && (h->op == OP_DRAW || h->op == OP_DRAW_IDX) && ex->in_pass && (h == seg_next || seg_anchor(h))) {
@@ -1553,7 +1558,7 @@ static void send_ready(int wait) {
             if (c->lay.pending && lay_trim(&c->lay, &P.ch[k - 1].left)) again = 1, P.n_layagain++;   // (chunk 0 is given none)
             if (again) chunk_record(k, 0, 1);
             vk_exec_frame_add(&c->counters);
-            for (int i = 0; i < c->done.n; i++) vk_completion_add(c->done.e[i].fence, c->done.e[i].fn, c->done.e[i].arg);
+            for (int i = 0; i < c->done.n; i++) vk_completion_ent(c->done.e[i]);
             if (c->drops && k < __atomic_load_n(&P.nch, __ATOMIC_ACQUIRE) - 1) P.drops_early += c->drops;
             P.sent = k + 1;
         }
@@ -1822,6 +1827,7 @@ recorded:;
 void vk_exec_par_tail(VkExec *ex) {
     if (!P.tail) return;
     P.tail = 0, P.n_tail++;
+    vk_exec_fence_cut(ex);   // MKW_FENCE_CUT: what the game waits for ends here
     vk_exec_queues_set(&P.wq);
     vk_exec_op_pos_set(P.plan_ops);
     vk_exec_draw_upd_seed(ex, P.upd, P.nupd);

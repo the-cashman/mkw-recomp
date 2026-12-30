@@ -153,6 +153,9 @@ void vk_tl_gpu(uint64_t f, uint64_t s, uint64_t e) {
     if (r) {
         set(r, T_G0, (int64_t)((double)s * cal_period) + cal_off);
         set(r, T_G1, (int64_t)((double)e * cal_period) + cal_off);
+        if (mem_early_logging())   // MKW_EARLY_LOG
+            rt_log("elog gpu fence %llu %lld %lld", (unsigned long long)f, (long long)((int64_t)((double)s * cal_period) + cal_off),
+                   (long long)((int64_t)((double)e * cal_period) + cal_off));
         r->gpu_busy += (int64_t)((double)(e - s) * cal_period);
         if (r->ng < TL_PARTS) {
             r->g0[r->ng] = (int64_t)((double)s * cal_period) + cal_off;

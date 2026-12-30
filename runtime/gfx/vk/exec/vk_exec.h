@@ -251,6 +251,10 @@ void vk_c0_fill(uint8_t bank[VK_C0_BYTES], int stage, const p_bind_buf ssbo[16],
 // alone (1 when op is one); a chunk's start (its state becomes this thread's, x_cur) and end (pass ended, a full barrier,
 // its views freed at its fence, x_cur cleared).
 int vk_exec_op(VkExec *ex, const op_hdr *h);
+// MKW_MESH_BATCH: the run of task/mesh draws that begins at h, at most left ops of one recording: the ops done, *next the one
+// after them; 0: none, h goes to vk_exec_op
+int vk_exec_mesh_run(VkExec *ex, const op_hdr *h, uint64_t left, const op_hdr **next);
+int vk_exec_mesh_batch(VkExec *ex, const op_hdr *h, uint64_t left, const op_hdr **next);   // the same, vk_exec_ops.c
 void vk_exec_drew(VkExec *ex);   // after a draw vk_exec_op recorded outside walk: the split check
 int vk_exec_state_op(VkExec *ex, uint32_t op, const void *a);
 // seen_depth: the depth images earlier chunks bound (nseen -1: unknown), which clear layer by layer (dc_layered)
@@ -261,6 +265,7 @@ void vk_exec_early_begin(uint64_t fence);
 void vk_exec_early_op(const op_hdr *h, uint64_t pos);
 void vk_exec_early_end(void);
 int vk_exec_early_wanted(void);   // MKW_EARLY_PART is on
+void vk_exec_fence_cut(VkExec *ex);   // vk_exec.c: MKW_FENCE_CUT, called before the temporal upscaler's first draw
 void vk_exec_op_pos_set(uint64_t pos);   // a chunk's thread: the position before its first op
 void vk_exec_chunk_end(VkExec *ex);
 // MKW_REPLAY_PAR_LAYERS: the layers of a depth image cleared ahead of their own clears and not written since
@@ -312,6 +317,7 @@ void vk_exec_par_tail(VkExec *ex);   // after vk_exec_par returned 1: what must 
 // ends, and their report
 void vk_exec_draw_timing_chunk(void);
 int vk_exec_draw_timing_chunks(char *buf, int size, double us_per_tick);
+void vk_exec_written_cut(VkExec *ex);   // vk_exec_cb.c: ranges written from here on are not those noted so far (MKW_FENCE_CUT)
 void vk_exec_written_share(VkExec *ex);   // vk_exec_cb.c: its chunks report each GPU-written range once (vk_exec_written.c)
 void vk_exec_par_log(void);
 // The chunk threads' placement (vk_place.c vk_replay_place, MKW_REPLAY_L3): thread t (1..n) on the processors of

@@ -9,6 +9,7 @@
 #include <stdio.h>
 
 #include "cfg.h"
+#include "gamelib_b.h"
 #include "host.h"
 #include "prof.h"
 #include "platform/platform.h"
@@ -30,11 +31,14 @@ static int frames_open(void) {
     }
     setvbuf(out, NULL, _IOFBF, 1 << 16);
     fputs("frame\tworld_ms\thost_ms\tab\tinterval_us\treplay_us\tpipe_us\ttex_us\tfence_us\tpace_us", out);
+    // MKW_TRACE=perf: the GPU's busy time read back since the last row (vk_sync_ts.c), a frame or two behind the row's own
+    if (rt_trace & RT_TRACE_PERF) fputs("\tgpu_us", out);
     // MKW_CPU_COUNTERS: per class of thread, CPU µs, thousands of cycles and of instructions, cache misses, run queue
     // µs, the spans measured (wall µs, waits µs)
     if (cpuctr_on())
         for (int c = 0; c < CPUCTR_N; c++)
             for (int v = 0; v < CPUCTR_V; v++) fprintf(out, "\t%s_%s", cls[c], val[v]);
+    if (rt_gamelib_side() >= 0) fputs("\tlib", out);   // MKW_GAMELIB_B: the build of this frame
     fputc('\n', out);
     rt_log("frames: one row per present to %s", path);
     return 1;
@@ -50,12 +54,18 @@ void frames_row(uint64_t frame, uint64_t interval_ns, const uint64_t wait_ns[], 
             (unsigned long long)((wait_ns[PERF_TEX] + wait_ns[PERF_ASTC]) / 1000),
             (unsigned long long)((wait_ns[PERF_FENCE] + wait_ns[PERF_DRAIN]) / 1000),
             (unsigned long long)(wait_ns[PERF_PACE] / 1000));
+    if (rt_trace & RT_TRACE_PERF) {
+        static uint64_t gpu;
+        uint64_t g = perf_gpu_busy_total();
+        fprintf(out, "\t%llu", (unsigned long long)((g - gpu) / 1000)), gpu = g;
+    }
     if (cpuctr_on()) {
         uint64_t v[CPUCTR_N][CPUCTR_V];
         cpuctr_take(v);
         for (int c = 0; c < CPUCTR_N; c++)
             for (int k = 0; k < CPUCTR_V; k++) fprintf(out, "\t%llu", (unsigned long long)(v[c][k] / div_by[k]));
     }
+    if (rt_gamelib_side() >= 0) fprintf(out, "\t%d", rt_gamelib_side());
     fputc('\n', out);
     if (frame % 60 == 0) fflush(out);
 }
