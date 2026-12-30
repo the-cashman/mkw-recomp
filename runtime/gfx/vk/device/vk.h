@@ -264,6 +264,7 @@ void gfx_vsync_bind_counter(volatile int32_t *counter);  // host-side stand-in f
 unsigned gfx_window_focus_messages(void);          // focus changes the window thread passed to oe_set_focus
 void gfx_window_release_vk(void);                  // vk_shutdown calls it first: destroys swapchain, surface, present objects
 long vk_validation_errors_total(void);             // validation errors since the first vk_init, across vk_shutdown
+void vk_exit_idle(void);                      // vk_device.c: the process ends: the GPU finishes, its clocks are let go
 
 // ---- memory and textures (vk_memory.c, vk_texture.c)
 // Guest or host threads; every call needs vk_init(). The first nine have the GfxBackend signatures of gfx.h; vk_backend.c builds
@@ -349,7 +350,10 @@ void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size);
 void *vk_usnap_take(const uint64_t *handles, int n);  // MKW_USNAP_AT_SUBMIT (vk_usnap_take.c), on the submitting thread:
                                                       // the copy, which travels with the submission (NULL none)
 void vk_usnap_take_use(void *take);                   // the replay thread, before recording: the next one to begin
-void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence);
+// apart (MKW_WALK_AHEAD): made on the thread "vk usnap", vk_usnap_join waits for its layout (the bindings can be resolved)
+// and vk_usnap_copied for its bytes, before anything of the submission goes to the GPU
+void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence, int apart);
+void vk_usnap_copied(void);
 void vk_usnap_join(void);   // MKW_USNAP_SPLIT: the whole snapshot of the submission in place (replay thread)
 void vk_usnap_end(uint64_t fence);
 int vk_usnap_find(uint64_t addr, uint64_t n, uint64_t align, VkDescriptorBufferInfo *out);
@@ -405,6 +409,8 @@ void vk_sync_split_cover(uint64_t ops);   // the next part's commands hold its s
 // which copies the bytes back into guest memory before telling the texture cache (vk_guest_written).
 void vk_mem_shadow_sync(uint64_t fence, int last);   // fence: the submission it is for (later parts skip pools synced
                                                      // for it); last: its last part
+void vk_mem_shadow_ahead(uint64_t fence);  // MKW_SHADOW_AHEAD: a large submission begins: the last one's pools are synced early
+void vk_mem_shadow_part(int on);           // the syncs until 0 leave the pools only expected so far (more parts follow)
 extern uint64_t vk_replay_submit;          // the submit number the replay thread is recording (vk_mem_capture.c)
 // What backs addr for the CPU's writes (diagnosis): 0 no pool, 1 imported (the GPU reads guest memory), 2 a shadow
 // synced from guest memory, 3 a shadow on the capture list not covered yet, 4 a shadow fed by submit captures.
@@ -710,6 +716,7 @@ void vk_crumb_cs(uint32_t id, const uint8_t *cs);   // a dispatch mark's compute
 void vk_crumbs_report(void);     // at a device loss (vk_exec_recent_log), once
 void vk_crumbs_report_hang(void);   // the same marks while the GPU makes no progress and no loss is reported (vk_sync.c)
 VkFormat vk_texture_view_format(const VkTexImage *img, VkFormat want);   // a target view's format the image allows
+int vk_texture_get_ready(const tex_t *t, const VkTexImage **out);   // that without making anything; 0: it takes vk_texture_get
 const VkTexImage *vk_texture_get(const tex_t *t);   // created and made current; NULL for BUFFER or unmapped formats
 // A texture slot; a slot whose texture was finalized follows the live texture at the same storage (hle_nvn.c).
 const VkTexImage *vk_texture_by_id(int id, view_t *view, int *has_view);
@@ -910,6 +917,8 @@ void vk_pt_submit_end(VkCommandBuffer cb, uint64_t fence);
 void vk_pt_frame(uint64_t frame);                    // at a present: the log line every 600
 void vk_pt_flush(uint64_t frame, uint64_t frames);   // the line now, over that many frames (end of a replay)
 int vk_pt_enabled(void);                             // vk_pt_on's answer without starting it
+int vk_pt_listing(void);                             // MKW_PASS_TIMING=list: marks carry labels
+void vk_pt_label(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // of the next mark
 int vk_pt_draw_mode(void);                           // MKW_PASS_TIMING=draw: marks per draw, summed by program pair
 void vk_pt_draw(VkCommandBuffer cb, const GfxShader *a, const GfxShader *b);   // before a draw or dispatch, any place
 // Runs fn(arg) on the completion thread once fence is done on the GPU (event writes, counter reports, sync state).

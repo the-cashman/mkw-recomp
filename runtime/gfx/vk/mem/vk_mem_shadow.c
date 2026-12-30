@@ -116,8 +116,51 @@ void shadow_fill(PoolRec *r) {
 int early_mode = -1;
 static int32_t sync_wants;   // syncs waiting for shadow_lock: the early thread lets them in before taking the next pool
 
+// MKW_SHADOW_AHEAD (default 1; "ab"; with the early syncs): when a large submission begins (vk_exec_par_ahead), the pools the
+// last large one resolved go to the early thread at once instead of each at its first use, ~0.5 ms later, when the
+// chunks are recorded: the first part waited 0.48 ms for the sync of what the early thread had not reached yet, of pools
+// of later parts too (24 karts, Ryzen 7 5700X3D). They are only expected (stouched 2) until the recording resolves them:
+// a part's sync (vk_mem_shadow_part) leaves those to the early thread, and the submission's last sync takes every one, so
+// none stays for the next. The bytes are the same by the comment above: the game wrote them before it submitted.
+static uint64_t ahead_fence;                      // atomic: the large submission being recorded
+static PoolRec **snext;                           // touch_lock: the pools it resolved, in the order of their first use
+static int nsnext, csnext;
+static int part_only;                             // replay thread (vk_mem_shadow_part)
+static uint64_t s_ahead, s_ahead_left;            // touch_lock: pools expected, and those a part's sync left
+
+void vk_mem_shadow_part(int on) { part_only = on; }
+
+static void ahead_note(PoolRec *r, uint64_t f) {
+    if (!f || f != __atomic_load_n(&ahead_fence, __ATOMIC_ACQUIRE) || __atomic_load_n(&r->tseen, __ATOMIC_RELAXED) == f ||
+        __atomic_exchange_n(&r->tseen, f, __ATOMIC_ACQ_REL) == f)
+        return;
+    plat_mutex_lock(&touch_lock);
+    if (nsnext == csnext) vk_mem_grow((void **)&snext, &csnext, sizeof *snext);
+    snext[nsnext++] = r;
+    plat_mutex_unlock(&touch_lock);
+}
+
+void vk_mem_shadow_ahead(uint64_t fence) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("SHADOW_AHEAD", "1");
+    if (!__atomic_load_n(&shadow_live, __ATOMIC_ACQUIRE) || early_mode <= 0 || !RT_KNOB_ON(early_mode)) return;
+    plat_mutex_lock(&touch_lock);
+    __atomic_store_n(&ahead_fence, fence, __ATOMIC_RELEASE);
+    int go = RT_KNOB_ON(on);
+    for (int i = nsnext - 1; i >= 0 && go; i--) {   // the early thread takes the last first
+        PoolRec *r = snext[i];
+        if (r->stouched || __atomic_load_n(&r->ssub, __ATOMIC_RELAXED) == fence) continue;
+        if (nstouch == cstouch) vk_mem_grow((void **)&stouch, &cstouch, sizeof *stouch);
+        stouch[nstouch++] = r, r->sfence = fence, r->stouched = 2, s_ahead++;
+    }
+    nsnext = 0;
+    if (nstouch) plat_cond_signal(&touch_cv);
+    plat_mutex_unlock(&touch_lock);
+}
+
 void shadow_touch(PoolRec *r) {
     uint64_t f = vk_exec_recording_fence();
+    ahead_note(r, f);
     if (f && __atomic_load_n(&r->ssub, __ATOMIC_RELAXED) == f) return;
     int early = f && early_mode > 0 && RT_KNOB_ON(early_mode);
     plat_mutex_lock(&touch_lock);
@@ -131,8 +174,8 @@ void shadow_touch(PoolRec *r) {
             if (nslate == cslate) vk_mem_grow((void **)&slate, &cslate, sizeof *slate);
             slate[nslate++] = r;
         }
-        r->stouched = 1;
     }
+    r->stouched = 1;   // (from 2: expected, on the list already, and used now)
     plat_mutex_unlock(&touch_lock);
 }
 
@@ -144,6 +187,8 @@ void shadow_forget(PoolRec *r) {
         if (stouch[i] == r) { stouch[i] = stouch[--nstouch]; break; }
     for (int i = 0; i < nslate; i++)
         if (slate[i] == r) { slate[i] = slate[--nslate]; break; }
+    for (int i = 0; i < nsnext; i++)
+        if (snext[i] == r) { memmove(snext + i, snext + i + 1, sizeof *snext * (size_t)(--nsnext - i)); break; }
     plat_mutex_unlock(&touch_lock);
     spend_take();
     cap_forget(r);
@@ -487,6 +532,25 @@ static void early_main(void *arg) {
     }
 }
 
+// shadow_lock held: the pools this sync takes into sbatch, off the lists; their number.
+static int touched_take(void) {
+    plat_mutex_lock(&touch_lock);
+    int n = nstouch + nslate, left = 0;
+    if (n > cbatch) {
+        cbatch = n * 2;
+        free(sbatch);
+        if (!(sbatch = malloc(sizeof *sbatch * (size_t)cbatch))) rt_fatal("vk: out of memory (shadow sync)");
+    }
+    n = 0;
+    for (int i = 0; i < nstouch; i++)
+        if (part_only && stouch[i]->stouched == 2) stouch[left++] = stouch[i];   // MKW_SHADOW_AHEAD: not used so far
+        else sbatch[n++] = stouch[i];
+    for (int i = 0; i < nslate; i++) sbatch[n++] = slate[i];
+    nstouch = left, nslate = 0, s_ahead_left += (uint64_t)left;
+    plat_mutex_unlock(&touch_lock);
+    return n;
+}
+
 void vk_mem_shadow_sync(uint64_t fence, int last) {
     if (!__atomic_load_n(&shadow_live, __ATOMIC_ACQUIRE)) return;
     uint64_t t0 = qpc();
@@ -516,17 +580,7 @@ void vk_mem_shadow_sync(uint64_t fence, int last) {
     cap_apply(sub);   // the CPU's writes as they were at each submit up to this one (vk_mem_capture.c)
     uint64_t t1 = qpc();
     s_t_cap += t1 - tl;
-    plat_mutex_lock(&touch_lock);
-    int n = nstouch + nslate;
-    if (n > cbatch) {
-        cbatch = n * 2;
-        free(sbatch);
-        if (!(sbatch = malloc(sizeof *sbatch * (size_t)cbatch))) rt_fatal("vk: out of memory (shadow sync)");
-    }
-    memcpy(sbatch, stouch, sizeof *sbatch * (size_t)nstouch);
-    memcpy(sbatch + nstouch, slate, sizeof *sbatch * (size_t)nslate);
-    nstouch = nslate = 0;
-    plat_mutex_unlock(&touch_lock);
+    int n = touched_take();
     if (n) sync_pools(sbatch, n, fence, sub);
     t1 = qpc();
     // The bases of this part's ranges: the shadow as the part is submitted with it.
@@ -581,6 +635,12 @@ void shadow_log(uint64_t frame) {
            "merge bases %.2f; waiting for shadow_lock %.2f; early syncs %.2f (%llu pools, in the steps above; %llu early bases)",
            qpc_ms(s_t_cap), qpc_ms(s_t_query), qpc_ms(s_t_copy), qpc_ms(s_t_base), qpc_ms(s_t_lock), qpc_ms(s_t_early),
            (unsigned long long)s_early, (unsigned long long)s_early_bases);
+    plat_mutex_lock(&touch_lock);
+    if (s_ahead)
+        rt_log("mem: shadow pools synced ahead of their first use since the last line: %llu expected, %llu left to the early "
+               "thread by a part's sync (MKW_SHADOW_AHEAD)", (unsigned long long)s_ahead, (unsigned long long)s_ahead_left);
+    s_ahead = s_ahead_left = 0;
+    plat_mutex_unlock(&touch_lock);
     s_t_cap = s_t_query = s_t_copy = s_t_base = s_t_lock = s_t_early = s_early = s_early_bases = 0;
     if (merge_mode > 0)
         rt_log("mem: shadow merge since the last line: %llu written ranges with a base (%.1f MiB), %llu over %llu MiB "
@@ -615,7 +675,7 @@ void shadow_log(uint64_t frame) {
 void shadow_reset(void) {
     plat_mutex_lock(&shadow_lock);
     plat_mutex_lock(&touch_lock);
-    nstouch = nslate = 0;
+    nstouch = nslate = nsnext = 0;
     plat_mutex_unlock(&touch_lock);
     wback_reset();
     s_live_n = s_live_bytes = 0;

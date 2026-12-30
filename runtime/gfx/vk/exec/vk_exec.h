@@ -264,6 +264,13 @@ int vk_exec_early_wanted(void);   // MKW_EARLY_PART is on
 void vk_exec_fence_cut(VkExec *ex);   // vk_exec.c: MKW_FENCE_CUT, called before the temporal upscaler's first draw
 void vk_exec_op_pos_set(uint64_t pos);   // a chunk's thread: the position before its first op
 void vk_exec_chunk_end(VkExec *ex);
+// MKW_REPLAY_PAR_LAYERS: the layers of a depth image cleared ahead of their own clears and not written since
+// (vk_exec_clear.c dc_layered), as one chunk leaves them to the next. vk_exec_chunk_layers, after vk_exec_chunk_begin:
+// the ones the walk says the chunk before leaves; vk_exec_chunk_layers_left: what the chunk this thread ended last left.
+typedef struct { VkImage img; uint32_t pending; float depth; } VkExecLayers;
+void vk_exec_chunk_layers(const VkExecLayers *l);
+VkExecLayers vk_exec_chunk_layers_left(void);
+int vk_exec_layers_mode(void);   // 1: a layered depth clear clears every layer at once (MKW_DEPTH_CLEAR_ALL)
 // MKW_SEC_DRAWS (vk_exec_sec.c): a chunk's passes recorded in secondaries of N draws (a measurement)
 void vk_exec_sec_chunk(int on);
 int vk_exec_sec_wanted(void);
@@ -298,6 +305,9 @@ int vk_exec_ssbo_at(const VkExec *ex, int st, const GfxShaderRes *r, p_bind_buf 
 // serially itself (a serial head that the rest of the submission did not follow in chunks); 0: walk as usual. diag: a
 // diagnosis that times ops or passes is on (chunks stay off). vk_exec_par_log: the perf line (MKW_TRACE=perf).
 int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag);
+// Before it, as soon as the submission's mirrors are begun: 1 when its walk goes ahead on a thread of its own
+// (MKW_WALK_AHEAD), while the caller makes the uniform snapshot.
+int vk_exec_par_ahead(VkExec *ex, const uint64_t *handles, int n, int diag);
 void vk_exec_par_tail(VkExec *ex);   // after vk_exec_par returned 1: what must stay in order (the temporal upscaler's part)
 // MKW_REPLAY_PAR_DRAW_TIMES (vk_exec_dstat.c): a chunk thread's MKW_TRACE=draw stage times, added when its chunk
 // ends, and their report

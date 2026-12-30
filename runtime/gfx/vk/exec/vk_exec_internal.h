@@ -32,6 +32,7 @@ typedef struct {   // MKW_DEPTH_CLEAR_ALL (dc_layered); per recording thread (MK
     // flickered, 07/11/2026): those clear layer by layer. An image no earlier chunk bound is as in the serial replay.
     const VkImage *seen;
     int nseen;
+    int carried;   // pending came from the chunk before (vk_exec_chunk_layers): seq is this thread's own, left alone
 } ExecDC;
 extern _Thread_local ExecDC DC EXEC_SHARED;
 static inline void dc_drop(const char *why) {

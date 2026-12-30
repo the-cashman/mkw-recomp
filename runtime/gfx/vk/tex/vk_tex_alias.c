@@ -245,6 +245,26 @@ const VkTexImage *vk_texture_get(const tex_t *t) {
     return e ? &e->pub : NULL;
 }
 
+// vk_texture_get's read-only path alone, for a thread that records nothing (MKW_WALK_AHEAD): 1 with the image when t's
+// is there and needs neither an upload nor a new entry; 0: ask vk_texture_get on the thread that records.
+int vk_texture_get_ready(const tex_t *t, const VkTexImage **out) {
+    *out = NULL;
+    if (!t->mem) return 1;
+    if (vk_guard_on()) return 0;
+    TexKey k;
+    make_key(t, &k);
+    lock_shared();
+    Tex *e = nvn_hm_get(&by_key, &k);
+    int ok = e && !e->pf && !e->released && (!e->pub.mirrored || e->pub.gpu_owned) && !memcmp(&e->t, t, sizeof *t);
+    if (ok) {
+        uint32_t ep = __atomic_load_n(&submit_epoch, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&e->seen, __ATOMIC_RELAXED) != ep) __atomic_store_n(&e->seen, ep, __ATOMIC_RELAXED);
+        *out = &e->pub;
+    }
+    unlock_shared();
+    return ok;
+}
+
 // Small render targets and pitch textures the CPU reads without NVN's invalidate (vk_texture_write_back_small);
 // small_pending: one may be dirty.
 int small_pending;
