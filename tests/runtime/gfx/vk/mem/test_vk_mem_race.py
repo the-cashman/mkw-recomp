@@ -111,6 +111,16 @@ int main(int argc, char **argv) {
         printf("wait %llu\n", (unsigned long long)race_check(&pool, 0x1000, 0x2000, 9, NULL));
         vk_exec_tail = 1, race_note(&pool, 0x1140, 0x1150);
         printf("wait %llu\n", (unsigned long long)race_check(&pool, 0x1000, 0x2000, 9, NULL));
+    } else if (!strcmp(w, "leak")) {   // notes of a pool that no copy asks about: the finished ones go as it grows
+        int most = 0;
+        for (int f = 1; f <= 5000; f++) {
+            cur_fence = (uint64_t)f, done_fence = f > 3 ? (uint64_t)f - 3 : 0;
+            for (int k = 0; k < 4; k++) race_note(&pool, 0x1100 + (uint64_t)k * 0x40, 0x1120 + (uint64_t)k * 0x40);
+            if (live_notes() > most) most = live_notes();
+        }
+        printf("most %s, room %s\n", most <= 128 ? "bounded" : "grown", bucket[bucket_of(&pool)].c <= 256 ? "bounded" : "grown");
+        poke(0x1100, 8, 0x66);   // the last fence still runs and reads it
+        printf("wait %llu\n", (unsigned long long)race_check(&pool, 0x1000, 0x2000, 5001, NULL));
     } else if (!strcmp(w, "frame")) {   // MKW_SHADOW_RACE=frame
         vk_exec_presented = 10, cur_fence = 5, race_note(&pool, 0x1100, 0x1200);   // frame 10 read it
         vk_exec_presented = 11, cur_fence = 6, race_note(&pool, 0x1300, 0x1400);   // frame 11 read it
@@ -170,6 +180,11 @@ def run(exe: Path, *args: str) -> list[str]:
 )
 def test_level(exe: Path, knobs: tuple[str, ...], level: int) -> None:
     assert run(exe, "level", *knobs)[0] == f"level {level}"
+
+
+def test_the_notes_of_a_pool_never_written_again_go(exe: Path) -> None:
+    # MKW_FENCE_CUT: 3,000 to 20,800 notes in 72 s of a race
+    assert run(exe, "leak", "-", "1", "-")[-2:] == ["most bounded, room bounded", "wait 5000"]
 
 
 def test_log_mode(exe: Path) -> None:

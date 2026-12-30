@@ -494,6 +494,7 @@ void vk_headroom_stop(void);   // before vmaDestroyAllocator
 int vk_vram_live(uint64_t *usage, uint64_t *budget);
 void vk_headroom_drop(void);   // the spare blocks held ahead go (MKW_TEX_RACE_PURGE)
 int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out);   // 1 when all of [addr, addr+size) is backed
+int vk_mem_resolve_cpu(uint64_t addr, uint64_t size, VkMemSpan *out);   // the same where only the CPU uses the bytes
 int vk_mem_virt_phys(uint64_t addr, uint64_t *phys);   // virtual pool page at addr: 1 and the GPU address it maps to
 
 // Sparse textures as Vulkan sparse images (vk_sparse.c). create: 1 and *img for a sparse texture of a virtual pool

@@ -1300,6 +1300,7 @@ static void chunk_record(int k, int t, int again) {
     vkEndCommandBuffer(c->cb);
     if (t) vk_exec_draw_timing_chunk();   // MKW_REPLAY_PAR_DRAW_TIMES: its stage times, apart from the replay thread's
     vk_mem_count_flush();   // MKW_COUNT_LOCAL: this chunk's census counts
+    vk_tmp_count_flush();   // and its scene draws
     vk_exec_cond_use(NULL, 0);
     vk_completion_defer(NULL);
     vk_exec_frame_cur = &vk_exec_frame_all;
@@ -1365,7 +1366,9 @@ static void take_chunks(int t, uint32_t gen) {
         int k = (int)(uint32_t)v;
         if (!chunk_wait(k, gen)) return;
         k = P.reverse ? P.nch - 1 - k : k < P.norder && P.order[k] < P.nch ? P.order[k] : k;
+        simtrace("kb", P.fence, (uint64_t)k, (uint64_t)t);   // MKW_SIMTRACE: thread t records chunk k
         chunk_record(k, t, 0);
+        simtrace("ke", P.fence, (uint64_t)k, (uint64_t)t);
         plat_mutex_lock(&P.lock);   // the replay thread may wait for this chunk to send it (send_ready)
         if (!k) P.ch0_rdy_ns += kern_now_ns() - P.t_job;
         __atomic_store_n(&P.ready[k], 1, __ATOMIC_RELEASE);

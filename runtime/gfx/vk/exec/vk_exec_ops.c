@@ -477,11 +477,11 @@ static int bind_handles(uint64_t *dst, int cap, const p_bind_handles *b) {
         warn_once(W_BIND, "a bind of %d handles at %d of stage %d is out of range: ignored", b->n, b->first, b->stage);
         return 0;
     }
-    if (!b->n) return 0;
-    size_t bytes = sizeof(uint64_t) * (size_t)b->n;
-    if (!memcmp(&dst[b->first], b->h, bytes)) return 0;
-    memcpy(&dst[b->first], b->h, bytes);
-    return 1;
+    // Compared and stored in one pass: most binds hold one handle or a few, and a memcmp and a memcpy each were 0.6 % of the
+    // chunk threads' time (24 karts, Ryzen 7 5700X3D, 30/12/2026).
+    uint64_t *d = &dst[b->first], diff = 0;
+    for (int i = 0; i < b->n; i++) diff |= d[i] ^ b->h[i], d[i] = b->h[i];
+    return diff != 0;
 }
 
 // DrawMeshTasks without VK_EXT_mesh_shader: the task program (if any) and the mesh

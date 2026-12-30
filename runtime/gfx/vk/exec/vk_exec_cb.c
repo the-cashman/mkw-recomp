@@ -368,6 +368,9 @@ void bind_vertex_buffers(VkExec *ex, uint32_t streams) {
     // (vk_mem_gen, read before any resolve), resolves to that buffer again: most draws change one stream or none.
     uint64_t gen = vk_mem_gen();
     int same_gen = B.vb_valid && B.vgen == gen;
+    // The same streams from the same ranges, none of them the snapshot's: what is bound stays (the loops below find
+    // nothing to change). Most draws; filling, comparing and copying all 17 was 3.5 % of the chunk threads' cycles.
+    if (same_gen && dyn && !seg_cap && !B.vsnap && B.vin_used == streams && !memcmp(B.vin, ex->vbuf, sizeof B.vin)) return;
     uint64_t vsnap_max = seg_cap ? 0 : vk_usnap_vbuf_max();   // MKW_SEG keeps a segment's buffers: not a copy's
     uint32_t vsnap = 0;
     for (int b = 0; b < 17; b++) {
