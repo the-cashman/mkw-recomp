@@ -37,6 +37,7 @@ HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -131,7 +132,8 @@ static void *holder(void *arg) {   // lets go hold_ns after the other thread sle
 int main(int argc, char **argv) {
     (void)argc;
     pthread_t t[4];
-    const char *what = argv[1];
+    const char *what = argv[1], *name = getenv("THREADS");   // the threads made here have it too
+    if (name) prctl(PR_SET_NAME, name, 0, 0, 0);
     patient = atoi(argv[2]), plat_cond_quiet(atoi(argv[2]));
     if (!strcmp(what, "lock")) {
         for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, i < 2 ? writer : reader, NULL);
@@ -207,8 +209,10 @@ def test_a_signal_nobody_waits_for(exe: Path) -> None:
     assert out(exe, "alone", "1") == [0, 0, 0]  # the wait that timed out no longer counts
 
 
-def test_the_log_of_long_waits_and_holds(exe: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("threads", ["vk test", "g:Main"])
+def test_the_log_of_long_waits_and_holds(exe: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threads: str) -> None:
     log = tmp_path / "locks.out"
+    monkeypatch.setenv("THREADS", threads)
     monkeypatch.setenv("MKW_LOCK_PROF", "1")
     monkeypatch.setenv("MKW_LOCK_LOG", str(log))
     assert out(exe, "held", "0", "sleep", "300000") == [200]
@@ -217,7 +221,8 @@ def test_the_log_of_long_waits_and_holds(exe: Path, tmp_path: Path, monkeypatch:
     assert (len(waits), len(holds)) == (200, 199)  # the first hold is not known: the profile starts with a contention
     assert len({r[4] for r in rows}) == 1  # one lock
     assert {r[3] for r in waits}.isdisjoint({r[3] for r in holds})  # the waiter and the holders
-    assert all(len(r) > 5 for r in rows)  # the calls
+    calls = {len(r) - 5 for r in rows}
+    assert min(calls) > 1 if threads == "vk test" else calls == {1}  # a game thread's stack is not unwound
     assert min(int(r[2]) for r in holds) >= 300000
 
 

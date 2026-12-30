@@ -163,7 +163,15 @@ static void lp_add(LpEnt *lp, const void *m, uint64_t t0, uintptr_t ra) {
 // thread slept through (H): its end in CLOCK_MONOTONIC ns, its length, the thread, the lock, and the calls that led to it, as
 // offsets from the executable, to look up in its symbols. Which section held the lock, not only who took it.
 #define LL_NS 20000
-static void ll_note(char kind, const void *m, uint64_t len) {
+// The calls only on the runtime's own threads ("vk ..."), others give their direct caller: the game's run on stacks of their own,
+// which backtrace() cannot read (a crash in the unwinder, chain-lkmoo, 30/12/2026).
+static int ll_unwinds(void) {
+    static __thread int known;   // 1 yes, 2 no
+    char n[16] = "";
+    if (!known) known = !prctl(PR_GET_NAME, n, 0, 0, 0) && !strncmp(n, "vk ", 3) ? 1 : 2;
+    return known == 1;
+}
+static void ll_note(char kind, const void *m, uint64_t len, uintptr_t ra) {
     static int fd = -2;
     int f = __atomic_load_n(&fd, __ATOMIC_ACQUIRE);
     if (f == -2) {
@@ -176,8 +184,10 @@ static void ll_note(char kind, const void *m, uint64_t len) {
     void *at[14];
     char b[400];
     uintptr_t base = plat_exe_base();
-    int n = backtrace(at, 14), k = snprintf(b, sizeof b, "%c\t%llu\t%llu\t%ld\t%lx", kind, (unsigned long long)plat_now_ns(),
-                                            (unsigned long long)len, (long)syscall(SYS_gettid), (unsigned long)((uintptr_t)m - base));
+    int n = ll_unwinds() ? backtrace(at, 14) : 0;
+    int k = snprintf(b, sizeof b, "%c\t%llu\t%llu\t%ld\t%lx", kind, (unsigned long long)plat_now_ns(),
+                     (unsigned long long)len, (long)syscall(SYS_gettid), (unsigned long)((uintptr_t)m - base));
+    if (n <= 2) k += snprintf(b + k, sizeof b - (size_t)k, "\t%lx", (unsigned long)(ra - base));
     for (int i = 2; i < n && k < (int)sizeof b - 24; i++) k += snprintf(b + k, sizeof b - (size_t)k, "\t%lx", (unsigned long)((uintptr_t)at[i] - base));
     b[k++] = '\n';
     if (write(f, b, (size_t)k) != k) return;   // a diagnosis: a full disk loses lines
@@ -191,7 +201,7 @@ static void lh_push(const void *m, uintptr_t ra) {
 static void lp_waited(const void *m, uint64_t t0, uintptr_t ra) {
     uint64_t len = plat_now_ns() - t0;
     lp_add(lp, m, t0, ra);
-    if (len >= LL_NS) ll_note('W', m, len);
+    if (len >= LL_NS) ll_note('W', m, len, ra);
 }
 
 static void lh_pop(const void *m, int slept) {
@@ -200,7 +210,7 @@ static void lh_pop(const void *m, int slept) {
             if (slept) {
                 uint64_t len = plat_now_ns() - lh[i].t;
                 lp_add(lp_hold, m, lh[i].t, lh[i].ra);
-                if (len >= LL_NS) ll_note('H', m, len);
+                if (len >= LL_NS) ll_note('H', m, len, lh[i].ra);
             }
             lh[i] = lh[--nlh];
             return;
