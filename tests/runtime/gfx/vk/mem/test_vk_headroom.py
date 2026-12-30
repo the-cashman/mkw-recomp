@@ -9,6 +9,7 @@ top_up), cut from the real source over a scripted device (heaps, types, budgets)
   half of VMA's block every request got dedicated memory, 16 MiB made and freed twice a second.
 - a top-up that lands in an existing block frees it at once; one that brings a new block keeps it as the type's
   anchor, freeing the previous one; dedicated memory is no headroom: freed, and the type is not checked again.
+- in a race the anchor's room goes to the others before a new block is made (a new one held up a frame by 10-34 ms).
 - a new block needs two blocks under 85 % of the budget; the anchor held stays until the use itself passes it (the
   spare block pushed its own heap past the limit, went, and was made again), or until no block has room beside it.
 
@@ -54,7 +55,7 @@ typedef struct { VkDeviceSize blockSize; int dedicatedMemory; } VmaAllocationInf
 typedef int PlatMutex, PlatEvent;
 static struct {
     int on, stop; volatile int32_t drop; PlatMutex lock; int started; PlatEvent ev; volatile uint32_t tid;
-    volatile int64_t types, made, other; VmaAllocation anchor[64];
+    volatile int64_t types, made, other; VmaAllocation anchor[64]; int race, race_makes;
 } H;
 static int shadow_live;
 static VmaBudget budget[VK_MAX_MEMORY_HEAPS];
@@ -140,6 +141,23 @@ int main(void) {
     budget[1].usage = 0;
     int again = top_up(&c, 1);
     printf("dedicated again %d anchor %d\n", again, H.anchor[1] ? H.anchor[1]->id : 0);
+
+    dedicated = 0;
+    budget[0].usage = 1000 * MIB;
+    top_up(&c, 0);
+    int spare = H.anchor[0]->id, made = (int)H.made;
+    H.race = 1;
+    has_room_in_block = 1;
+    top_up(&c, 0);
+    printf("race, room: anchor kept %d, blocks %d\n", H.anchor[0] && H.anchor[0]->id == spare, (int)H.made - made);
+    has_room_in_block = 0;
+    top_up(&c, 0);
+    printf("race, full: anchor %d, blocks %d\n", H.anchor[0] != NULL, (int)H.made - made);
+    top_up(&c, 0);
+    printf("race, full again: anchor %d, blocks %d\n", H.anchor[0] != NULL, (int)H.made - made);
+    H.race_makes = 1;
+    top_up(&c, 0);
+    printf("race as before: blocks %d\n", (int)H.made - made);
     return 0;
 }
 """
@@ -177,4 +195,14 @@ def test_the_spare_block_does_not_evict_itself(out: list[str]) -> None:
 
 
 def test_capped_heap_and_dedicated_memory(out: list[str]) -> None:
-    assert out[18:] == ["capped 1", "free 6", "dedicated again 0 anchor 0"]
+    assert out[18:21] == ["capped 1", "free 6", "dedicated again 0 anchor 0"]
+
+
+def test_a_race_gets_the_spare_blocks_room_before_a_new_block(out: list[str]) -> None:
+    race = [line for line in out[21:] if not line.startswith("free")]
+    assert race == [
+        "race, room: anchor kept 1, blocks 0",
+        "race, full: anchor 0, blocks 0",  # the anchor's half goes to the others first
+        "race, full again: anchor 1, blocks 1",
+        "race as before: blocks 2",
+    ]
