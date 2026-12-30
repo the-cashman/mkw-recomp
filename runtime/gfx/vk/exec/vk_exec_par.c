@@ -1368,7 +1368,9 @@ static void take_chunks(int t, uint32_t gen) {
         int k = (int)(uint32_t)v;
         if (!chunk_wait(k, gen)) return;
         k = P.reverse ? P.nch - 1 - k : k < P.norder && P.order[k] < P.nch ? P.order[k] : k;
+        simtrace("kb", P.fence, (uint64_t)k, (uint64_t)t);   // MKW_SIMTRACE: thread t records chunk k
         chunk_record(k, t, 0);
+        simtrace("ke", P.fence, (uint64_t)k, (uint64_t)t);
         plat_mutex_lock(&P.lock);   // the replay thread may wait for this chunk to send it (send_ready)
         if (!k) P.ch0_rdy_ns += kern_now_ns() - P.t_job;
         __atomic_store_n(&P.ready[k], 1, __ATOMIC_RELEASE);
