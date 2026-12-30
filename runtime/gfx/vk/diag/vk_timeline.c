@@ -174,6 +174,35 @@ void vk_tl_wait(uint64_t f, int64_t t0, int64_t t1) {
     plat_mutex_unlock(&lock);
 }
 
+// MKW_TL_ROWS=<file> (with MKW_TRACE_TL): a row per submission, for what single frames spend their time on: the frame, the
+// value, the submission's times on CLOCK_MONOTONIC in us (0: not reached), its parts and the GPU's busy time.
+static void rows_add(uint64_t lo, uint64_t hi) {   // lock held
+    static FILE *out;
+    static int state;
+    if (!state) {
+        const char *path = cfg_get("MKW_TL_ROWS");
+        out = path && *path ? fopen(path, "w") : NULL;
+        state = out ? 1 : -1;
+        if (out) {
+            setvbuf(out, NULL, _IOFBF, 1 << 18);
+            fputs("frame\tvalue\tab\tsub\treplay0\treplay1\tq0\tq1\tgpu0\tgpu1\treached\treleased\twait0\twait1\tparts\tbusy\tcpu\n", out);
+        }
+    }
+    if (state < 0) return;
+    static uint64_t frame;
+    frame++;
+    for (uint64_t f = lo + 1; f <= hi; f++) {
+        const TlRec *r = rec(f);
+        if (!r || !r->t[T_SUB]) continue;
+        const int64_t t[] = {r->t[T_SUB], r->t[T_RS], r->t[T_RE], r->nq ? r->q[0] : 0, r->t[T_VK], r->t[T_G0], r->t[T_G1],
+                             r->t[T_REACH], r->t[T_DONE], r->t[T_W0], r->t[T_W1]};
+        fprintf(out, "%llu\t%llu\t%d", (unsigned long long)frame, (unsigned long long)f, rt_ab());
+        for (size_t i = 0; i < sizeof t / sizeof *t; i++) fprintf(out, "\t%lld", (long long)(t[i] / 1000));
+        fprintf(out, "\t%u\t%lld\t%lld\n", r->nq, (long long)(r->gpu_busy / 1000), (long long)(r->cpu / 1000));
+    }
+    if (frame % 240 == 0) fflush(out);
+}
+
 // The frame of values (lo, hi): its first submit is the origin.
 static void frame_add(uint64_t lo, uint64_t hi) {
     int64_t s0 = 0, v[T_N] = {0}, busy = 0, sub_last = 0, cpu = 0;
@@ -239,7 +268,7 @@ void vk_tl_present(uint64_t f, uint64_t frame) {
     plat_mutex_lock(&lock);
     memmove(pres + 1, pres, sizeof pres - sizeof pres[0]);
     pres[0] = f;
-    if (++npres > TL_LAG + 1) frame_add(pres[TL_LAG + 1], pres[TL_LAG]);
+    if (++npres > TL_LAG + 1) frame_add(pres[TL_LAG + 1], pres[TL_LAG]), rows_add(pres[TL_LAG + 1], pres[TL_LAG]);
     plat_mutex_unlock(&lock);
     if (frame % (uint64_t)every) return;
     for (int k = 0; k < 2; k++) {

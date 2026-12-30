@@ -44,7 +44,7 @@ def paths_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
     # As in test_audio_mixer_adpcm.py, cut the actual functions, not a second implementation. Only the C++ aggregate's
     # spelling becomes a C compound literal; the same production fields and generation assignment are compiled.
     snippets = [
-        'static const char *rt_default_romfs = "";\n',
+        'const char rt_default_romfs[] = "";\n',   # as host.h declares it, which the stubs include
         'static char pp_romfs[PLAT_PATH_MAX * 2];\n',
         'int plat_dir_exists(const char *p) { struct stat s; return !stat(p, &s) && S_ISDIR(s.st_mode); }\n',
         cut(boot, "static const char *portable_path(", "static void portable_paths("),
