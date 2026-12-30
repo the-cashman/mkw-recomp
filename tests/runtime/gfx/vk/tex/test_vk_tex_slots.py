@@ -243,6 +243,7 @@ static uint64_t plat_now_ns(void) { return 0; }
 static void unresolved_note(int id, const TexSlot *s) { (void)id, (void)s; }
 static void late_note(int id, const TexSlot *s) { (void)id, (void)s; }
 static void tex_pf_first_use(Tex *e, uint32_t n) { (void)e, (void)n; }
+static int tex_apart(const tex_t *t) { (void)t; return 0; }   // MKW_TEX_APART has a test of its own (test_vk_tex_apart.py)
 static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
     *view = s->v, *has_view = s->has_view;
     return &e_main;
