@@ -1207,6 +1207,20 @@ static int vk_be_fence_wait_issued(uint64_t value, uint64_t timeout_ns) {
     return vk_sync_game_wait(f, timeout_ns);
 }
 
+// The image acquire's wait for the frame that replaced the image (nvn_api_obj.c acquire_wait). With MKW_FENCE_CUT it ends
+// at that frame's cut too with MKW_ACQUIRE_CUT=1 (default 0; "ab"): what it protects is the game's memory the frame still reads,
+// which the shadow copies wait for on their own after a cut (vk_mem_race.c), and the image itself is only drawn to by
+// commands queued behind the frame's. Not with frame generation, whose own queue may read the image.
+static int acquire_cut(void) {
+    static int mode = -1;
+    if (mode < 0) mode = vk_fg_wanted() ? 0 : rt_knob("ACQUIRE_CUT", "0");
+    return RT_KNOB_ON(mode);
+}
+static uint64_t vk_be_frame_done(void) { return acquire_cut() ? vk_sync_game_done() : vk_sync_fence_done(); }
+static int vk_be_frame_wait(uint64_t value, uint64_t timeout_ns) {
+    return acquire_cut() ? vk_sync_game_wait(value, timeout_ns) : vk_sync_fence_wait(value, timeout_ns);
+}
+
 const GfxBackend gfx_vulkan_backend = {
     .name = "vulkan",
     .pool_init = vk_be_pool_init,
@@ -1221,8 +1235,8 @@ const GfxBackend gfx_vulkan_backend = {
     .held_fill = vk_be_held_fill,
     .fence_wait = vk_sync_game_wait,
     .fence_done = vk_sync_game_done,
-    .frame_wait = vk_sync_fence_wait,
-    .frame_done = vk_sync_fence_done,
+    .frame_wait = vk_be_frame_wait,
+    .frame_done = vk_be_frame_done,
     .fence_queued = vk_sync_fence_queued,
     .fence_wait_issued = vk_be_fence_wait_issued,
     .present = vk_be_present,

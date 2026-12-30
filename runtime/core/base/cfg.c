@@ -344,6 +344,7 @@ static const CfgRow rows[] = {
     KS("NEWUI_ASKED", "launcher"),   // the classic start screen's card that offers the new one, answered (launcher.cpp)
     K("AB"),
     K("AB_INVERT"),
+    K("ACQUIRE_CUT"),
     K("ACQUIRE_GPU"),
     K("ACQUIRE_HIRES"),
     K("ADDR_QUEUES"),
