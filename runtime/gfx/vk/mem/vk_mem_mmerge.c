@@ -73,7 +73,9 @@ typedef struct {
 typedef struct { PoolRec *r; uint64_t lo, hi, boff; int ci, next, early; } MJob;   // early: merged at a part (mmerge_early)
 
 int mmerge_mode = -1;              // MKW_MIRROR_MERGE (rt_knob)
-int mmerge_all;                    // MKW_MIRROR_MERGE_ALL=1: shadowed pools too (vk_mem_mirror.c merged)
+int mmerge_all;                    // MKW_MIRROR_MERGE_ALL (rt_knob): shadowed pools too (vk_mem_mirror.c merged)
+static uint64_t (*early_rg)[2];    // replay thread: mmerge_early_ranges
+static int nearly_rg, cearly_rg;
 static int ready, census_on, align_ = 4;
 static uint64_t max_range;
 static VkDescriptorSetLayout dsl;
@@ -302,8 +304,7 @@ void mmerge_init(VkCtx *c) {
     max_range = l->maxStorageBufferRange;
     const char *e = cfg_get("MKW_MIRROR_MERGE_CENSUS");
     census_on = e && *e && strcmp(e, "0") != 0;
-    e = cfg_get("MKW_MIRROR_MERGE_ALL");
-    mmerge_all = e && *e && strcmp(e, "0") != 0;
+    mmerge_all = rt_knob("MIRROR_MERGE_ALL", mem_early_part_on() > 0 ? "1" : "0");
     ready = 1;
     rt_log("mem: mirror write-backs of %s merged on the GPU: only what the GPU changed reaches the pool "
            "(MKW_MIRROR_MERGE%s)%s", mmerge_all ? "every pool (MKW_MIRROR_MERGE_ALL)" : "pools without a shadow",
@@ -648,7 +649,9 @@ int mmerge_early(VkCommandBuffer cb, uint64_t *pages, int n, uint64_t fence, uin
             const MJob *J = &jobs[j];
             uint64_t lo = J->r->import_lo + J->lo, hi = J->r->import_lo + J->hi;
             if (hi <= p || lo >= p + 0x1000 || J->early) continue;
-            if (j >= based || J->ci < 0 || !vk_exec_early_final(fence, lo, hi, ops)) ok = 0;
+            if (j >= based || J->ci < 0 || !vk_exec_early_final(fence, lo, hi, ops) ||
+                (J->r->smap && !vk_mem_late_ready(lo, hi, fence)))
+                ok = 0;
             int seen = 0;
             for (int k = 0; k < nsel && !seen; k++) seen = order[k] == j;
             if (ok && !seen) order[nsel++] = j;
@@ -659,8 +662,14 @@ int mmerge_early(VkCommandBuffer cb, uint64_t *pages, int n, uint64_t fence, uin
         }
         pages[keep++] = p;
     }
+    nearly_rg = 0;
     if (nsel) {
-        for (int k = 0; k < nsel; k++) jobs[order[k]].early = 1;
+        while (cearly_rg < nsel) vk_mem_grow((void **)&early_rg, &cearly_rg, sizeof *early_rg);
+        for (int k = 0; k < nsel; k++) {
+            MJob *J = &jobs[order[k]];
+            J->early = 1;
+            early_rg[nearly_rg][0] = J->r->import_lo + J->lo, early_rg[nearly_rg++][1] = J->r->import_lo + J->hi;
+        }
         barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         merge_jobs(cb, cur, order, nsel, cur->id % CENSUS_SLOTS, 0);
@@ -672,6 +681,11 @@ int mmerge_early(VkCommandBuffer cb, uint64_t *pages, int n, uint64_t fence, uin
     s_early_pages += (uint64_t)keep;
     plat_mutex_unlock(&mm_lock);
     return keep;
+}
+
+int mmerge_early_ranges(const uint64_t (**r)[2]) {
+    *r = (const uint64_t (*)[2])early_rg;
+    return nearly_rg;
 }
 
 // The submission's end (vk_mem_mirror_end), after its last command: every job with a base merged in one dispatch, the

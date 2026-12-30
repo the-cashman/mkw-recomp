@@ -446,7 +446,7 @@ static int test_import(pool_t *pool) {
     GCHECK(n == 4 && pages[0] == a + 0x30000 && pages[3] == a + 0x33000, "CPU writes to 4 pages: %llu reported",
            (unsigned long long)n);
     vk_mem_resolve(a + 0x30000, 0x4000, &sp);
-    vk_mem_shadow_sync(0);
+    vk_mem_shadow_sync(0, 1);
     copy_wait(sp.buffer, sp.offset, sb, 0, 0x4000);
     vmaInvalidateAllocation(c->vma, sa, 0, VK_WHOLE_SIZE);
     GCHECK(!memcmp(s, m + 0x30000, 0x4000), "GPU read of CPU-written heap differs");
@@ -479,11 +479,11 @@ static int test_merge(pool_t *pool) {
     uint8_t *s = vk_staging(0x100, &sb, &sa);
     memset(m, 1, 0x100);
     vk_mem_resolve(a, 0x100, &sp);
-    vk_mem_shadow_sync(0);
+    vk_mem_shadow_sync(0, 1);
     vk_mem_gpu_pending(a, 0x100);   // recorded: the part may write the whole range
     m[0x40] = 7;                    // the CPU's arguments, after the recording and before the submit
     vk_mem_resolve(a, 0x100, &sp);
-    vk_mem_shadow_sync(0);          // the part goes
+    vk_mem_shadow_sync(0, 1);          // the part goes
     copy_wait(sp.buffer, sp.offset, sb, 0, 0x100);
     vmaInvalidateAllocation(c->vma, sa, 0, VK_WHOLE_SIZE);
     GCHECK(s[0x40] == 7, "the GPU read %u, not the CPU's 7 written after recording", s[0x40]);
@@ -514,14 +514,14 @@ static int test_capture(pool_t *pool) {
     vk_mem_shadow_capture(100);   // capturing from here on
     vk_replay_submit = 100;
     vk_mem_resolve(a, 0x10, &sp);
-    vk_mem_shadow_sync(0);        // the replay uses the pool: it goes on the list
+    vk_mem_shadow_sync(0, 1);        // the replay uses the pool: it goes on the list
     for (int k = 1; k <= 3; k++) {
         m[0] = (uint8_t)k;
         vk_mem_shadow_capture(100 + (uint64_t)k);
         m[0] = (uint8_t)(k + 10);   // after the submit: the replay of 100 + k must not see it
         vk_replay_submit = 100 + (uint64_t)k;
         vk_mem_resolve(a, 0x10, &sp);
-        vk_mem_shadow_sync(0);
+        vk_mem_shadow_sync(0, 1);
         copy_wait(sp.buffer, sp.offset, sb, 0, 0x10);
         vmaInvalidateAllocation(c->vma, sa, 0, VK_WHOLE_SIZE);
         got[k - 1] = s[0];

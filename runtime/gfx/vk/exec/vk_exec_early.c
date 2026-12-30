@@ -69,7 +69,16 @@ void vk_exec_early_op(const op_hdr *h, uint64_t pos) {
     if (t0) c_walk_ns += kern_now_ns() - t0, c_ops++;
 }
 
-void vk_exec_early_end(void) { __atomic_store_n(&E.done, E.on, __ATOMIC_RELEASE); }
+void vk_exec_early_end(void) {
+    if (E.on && E.n > 8 && mem_early_logging()) {   // MKW_EARLY_LOG
+        rt_log("elog walk %llu fence %llu ops %llu writes %d unknown %d", (unsigned long long)kern_now_ns(),
+               (unsigned long long)E.fence, (unsigned long long)E.pos, E.n, nvn_subw_walk_unknown(E.w));
+        for (int i = 0; i < E.n; i++)
+            rt_log("elog write %llu %#llx %#llx op %llu other %u", (unsigned long long)E.fence, (unsigned long long)E.e[i].lo,
+                   (unsigned long long)E.e[i].hi, (unsigned long long)E.e[i].pos, E.e[i].other);
+    }
+    __atomic_store_n(&E.done, E.on, __ATOMIC_RELEASE);
+}
 
 int vk_exec_early_wanted(void) { return mem_early_part_on() > 0; }
 

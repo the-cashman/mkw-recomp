@@ -76,6 +76,34 @@ void mem_early_wb_check(uint64_t a, uint64_t n, uint64_t f) {
     if (w) mem_early_ev_note(2, a, w, mem_fence_done ? mem_fence_done() : 0, 0);
 }
 
+// MKW_EARLY_LOG=1 with MKW_PROBE (diagnosis): inside the window, a line for each touch of a watched page (this file), each
+// range the submission writes with its op's position (vk_exec_early.c), each part with the ops it holds and its GPU
+// times (vk_sync.c, vk_timeline.c) and each merged write-back with the bytes the GPU changed (vk_mem_merge.c): joined
+// offline they say which pass writes what the game reads, and when.
+int mem_early_logging(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("EARLY_LOG", "0");
+    return on > 0 && seqwatch_probe();
+}
+
+// frz_lock held: a game thread touched watched page p at a; pieces: the 64-byte pieces its newest writer writes.
+void mem_early_touch_log(uint64_t a, uint64_t fence, uint64_t done, int kind, uint64_t pieces, int known) {
+    uint64_t lr[3] = {0};
+    const Cpu *c = tcur->cur;
+    if (c) {
+        lr[0] = c->x[30];
+        uint64_t fp = c->x[29], fr[2];
+        for (int i = 1; i < 3 && fp && !(fp & 7) && plat_mem_peek(fr, fp, 16); i++) lr[i] = fr[1], fp = fr[0] > fp ? fr[0] : 0;
+    }
+    rt_log("elog touch %llu %s %#llx kind %d fence %llu last %llu prev %llu done %llu rel %llu pieces %d %#llx pc exe+%#llx "
+           "guest %#llx < %#llx < %#llx", (unsigned long long)plat_now_ns(), plat_fault_write ? "W" : "R",
+           (unsigned long long)a, kind, (unsigned long long)fence, (unsigned long long)mem_lastf[a / PAGE],
+           (unsigned long long)mem_prevf[a / PAGE], (unsigned long long)done,
+           (unsigned long long)__atomic_load_n(&mem_early_rel, __ATOMIC_ACQUIRE), known, (unsigned long long)pieces,
+           (unsigned long long)(plat_fault_pc - plat_exe_base()), (unsigned long long)lr[0], (unsigned long long)lr[1],
+           (unsigned long long)lr[2]);
+}
+
 void mem_early_ev_log(void) {   // every frame: the events since the last call
     if (!__atomic_load_n(&nev, __ATOMIC_RELAXED)) return;
     plat_mutex_lock(&ev_lock);
