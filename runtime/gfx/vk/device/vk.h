@@ -264,6 +264,7 @@ void gfx_vsync_bind_counter(volatile int32_t *counter);  // host-side stand-in f
 unsigned gfx_window_focus_messages(void);          // focus changes the window thread passed to oe_set_focus
 void gfx_window_release_vk(void);                  // vk_shutdown calls it first: destroys swapchain, surface, present objects
 long vk_validation_errors_total(void);             // validation errors since the first vk_init, across vk_shutdown
+void vk_exit_idle(void);                      // vk_device.c: the process ends: the GPU finishes, its clocks are let go
 
 // ---- memory and textures (vk_memory.c, vk_texture.c)
 // Guest or host threads; every call needs vk_init(). The first nine have the GfxBackend signatures of gfx.h; vk_backend.c builds
@@ -894,6 +895,8 @@ void vk_pt_submit_end(VkCommandBuffer cb, uint64_t fence);
 void vk_pt_frame(uint64_t frame);                    // at a present: the log line every 600
 void vk_pt_flush(uint64_t frame, uint64_t frames);   // the line now, over that many frames (end of a replay)
 int vk_pt_enabled(void);                             // vk_pt_on's answer without starting it
+int vk_pt_listing(void);                             // MKW_PASS_TIMING=list: marks carry labels
+void vk_pt_label(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // of the next mark
 int vk_pt_draw_mode(void);                           // MKW_PASS_TIMING=draw: marks per draw, summed by program pair
 void vk_pt_draw(VkCommandBuffer cb, const GfxShader *a, const GfxShader *b);   // before a draw or dispatch, any place
 // Runs fn(arg) on the completion thread once fence is done on the GPU (event writes, counter reports, sync state).

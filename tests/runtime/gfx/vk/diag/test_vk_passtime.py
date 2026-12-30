@@ -49,6 +49,7 @@ static void rt_log(const char *f, ...) {
     putchar('\n');
 }
 static void pt_pairs_log(uint64_t frame, uint64_t frames) { (void)frame, (void)frames; }
+static struct { uint64_t frames; } gfx_counters = {599};   // the next present's: not one MKW_PASS_TIMING=list logs
 
 #include "state.inc"
 #include "code.inc"
@@ -77,6 +78,8 @@ def test_the_time_outside_passes_is_split(tmp_path: Path) -> None:
         for head in (
             "int vk_pt_op(",
             "void vk_pt_mark(",
+            "static int pt_listed(",
+            "static int pt_outside(",
             "static void pt_add(",
             "static void pt_read(",
             "void vk_pt_submit_begin(",
@@ -84,11 +87,10 @@ def test_the_time_outside_passes_is_split(tmp_path: Path) -> None:
             "void vk_pt_part_begin(",
             "void vk_pt_submit_end(",
             "static int by_ns(",
-            "static int pt_outside(",
             "static void pt_log(uint64_t frame, uint64_t frames) {",
         )
     )
-    sub = "typedef struct { uint32_t first, n; } PtSub;\n#define rt_fatal(...) abort()\n"
+    sub = "typedef struct { uint32_t first, n; uint64_t frame, fence; } PtSub;\n#define rt_fatal(...) abort()\n"
     ops = srccut.between(ROOT / "runtime/gfx/nvn/api/nvn_obj.h", "    OP_END, OP_JUMP", "    OP_COUNT_")
     cuts = {"state.inc": state, "code.inc": sub + code, "ops.inc": f"enum {{\n{ops}}};\n"}
     exe = srccut.build(tmp_path, HARNESS, cuts)

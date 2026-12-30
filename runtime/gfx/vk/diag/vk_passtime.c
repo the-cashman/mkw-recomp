@@ -12,6 +12,10 @@
 // keys (build/spirv/<key>.glsl). The end-of-pipe timestamps overlap draws, so a draw's interval is its share of the
 // time the GPU spent finishing it. The slots are reset on the host after each read (hostQueryReset), as a reset command
 // cannot go inside a pass.
+//
+// MKW_PASS_TIMING=list logs two frames in 600 (list=N: in N; "draw,list" for both) mark by mark, in GPU order: each pass's size, targets, clears, draws and why it
+// has a barrier before it, each dispatch's program and groups, each op; with its start after the submission's first mark.
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,7 +43,10 @@ static uint32_t pt_key[PT_N];        // replay thread writes, completion thread 
 static PlatMutex pt_lock = PLAT_MUTEX_INIT;   // below
 static struct { uint32_t key; uint64_t ns, n; } pt_sum[PT_KEYS];
 static uint64_t pt_frames0;
-static int pt_host_reset, pt_draws;
+static int pt_host_reset, pt_draws, pt_list;   // pt_list: two frames in that many are logged mark by mark, 0 none
+#define PT_LABEL 144
+static char (*pt_lab)[PT_LABEL];     // list mode: what each slot opens; replay thread writes, completion thread reads
+static char pt_pend[PT_LABEL];       // list mode: the next mark's label
 static uint32_t pt_dkey[PT_N];       // draw mode: pair index + 1 of the interval a slot opens, 0 for none
 static struct { const GfxShader *a, *b; } pt_pair[PT_PAIRS];   // replay thread inserts; slots never change once set
 static volatile uint32_t pt_npairs;
@@ -65,10 +72,13 @@ int vk_pt_on(void) {
     if (f12.hostQueryReset) {
         pt_host_reset = 1;
         vkResetQueryPool(c->device, pt_pool, 0, PT_N);
-        pt_draws = !strcmp(e, "draw");
-    } else if (!strcmp(e, "draw")) {
+        pt_draws = strstr(e, "draw") != NULL;
+    } else if (strstr(e, "draw")) {
         rt_log("vk: MKW_PASS_TIMING=draw needs hostQueryReset: timing by pass size only");
     }
+    const char *l = strstr(e, "list");
+    int every = l && l[4] == '=' ? atoi(l + 5) : 600;
+    pt_list = l && every > 0 && (pt_lab = calloc(PT_N, sizeof *pt_lab)) ? every : 0;
     pt_mask = ~0ull;   // the queue's valid bits: 64 on the devices measured; a wrap shows as one dropped interval
     rt_log("vk: MKW_PASS_TIMING: GPU time by render pass size%s every 600 presents", pt_draws ? " and program pair" : "");
     return pt_on = 1;
@@ -97,9 +107,24 @@ void vk_pt_mark(VkCommandBuffer cb, uint32_t key) {
     vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pt_pool, q);
     pt_key[q] = key ? key : PT_AFTER | pt_op;
     pt_dkey[q] = 0;
+    if (pt_list) memcpy(pt_lab[q], pt_pend, PT_LABEL), pt_pend[0] = 0;
 }
 
-int vk_pt_draw_mode(void) { return pt_draws; }
+int vk_pt_listing(void) { return pt_list; }
+
+void vk_pt_label(const char *fmt, ...) {   // list mode: of the next mark
+    if (!pt_list) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(pt_pend, sizeof pt_pend, fmt, ap);
+    va_end(ap);
+}
+
+static int pt_listed(uint64_t frame) { return pt_list && frame % (uint64_t)pt_list < 2; }
+
+int vk_pt_draw_mode(void) {   // "draw,list": not in the frames listed
+    return pt_draws && !pt_listed(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
+}
 
 // Replay thread, right before a draw or dispatch is recorded (inside a pass or not).
 void vk_pt_draw(VkCommandBuffer cb, const GfxShader *a, const GfxShader *b) {
@@ -119,7 +144,9 @@ void vk_pt_draw(VkCommandBuffer cb, const GfxShader *a, const GfxShader *b) {
     pt_dkey[q] = i + 1;
 }
 
-typedef struct { uint32_t first, n; } PtSub;
+typedef struct { uint32_t first, n; uint64_t frame, fence; } PtSub;
+
+static int pt_outside(uint32_t key) { return !(key >> 31) && (key & PT_AFTER) == PT_AFTER; }
 
 static void pt_add(uint32_t key, uint64_t ns) {   // pt_lock held
     int i = 0;
@@ -131,6 +158,8 @@ static void pt_add(uint32_t key, uint64_t ns) {   // pt_lock held
 static void pt_read(void *arg) {   // completion thread, after the submission's fence
     PtSub *s = arg;
     VkCtx *c = vk_ctx();
+    int list = pt_listed(s->frame);
+    static uint64_t list_frame, list_t0;
     uint64_t prev = 0;
     uint32_t pkey = 0, pdkey = 0;
     plat_mutex_lock(&pt_lock);
@@ -143,6 +172,15 @@ static void pt_read(void *arg) {   // completion thread, after the submission's 
         }
         if (pt_host_reset) vkResetQueryPool(c->device, pt_pool, q, 1);
         t &= pt_mask;
+        if (list) {   // the frame's marks: µs after its first one, and what begins there
+            if (s->frame != list_frame) list_frame = s->frame, list_t0 = t;
+            uint32_t k = pt_key[q];
+            const char *what = k == PT_WAIT ? "part end" : k == PT_START ? "part start" : k >> 31 ? "dispatch"
+                               : pt_outside(k) ? "after" : k >> 30 ? "op" : k >> 29 == 1 ? "clear" : "pass";
+            rt_log("ptl %llu %llu %.1f %s %s %s", (unsigned long long)s->frame, (unsigned long long)s->fence,
+                   (double)(int64_t)(t - list_t0) * pt_period / 1e3, what,
+                   !(k >> 31) && k >> 30 && k != PT_WAIT && k != PT_START ? nvn_op_name(k & 0xffff) : "-", pt_lab[q]);
+        }
         if (prev && t >= prev) {
             uint64_t ns = (uint64_t)((double)(t - prev) * pt_period);
             if (pdkey) pt_psum[pdkey - 1].ns += ns, pt_psum[pdkey - 1].n++;
@@ -169,6 +207,7 @@ void vk_pt_submit_end(VkCommandBuffer cb, uint64_t fence) {
     PtSub *s = malloc(sizeof *s);
     if (!s) rt_fatal("vk: out of memory");
     s->first = pt_first % PT_N, s->n = pt_next - pt_first;
+    s->frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), s->fence = fence;
     vk_completion_add(fence, pt_read, s);
 }
 
@@ -228,8 +267,6 @@ void vk_pt_frame(uint64_t frame) {
 void vk_pt_flush(uint64_t frame, uint64_t frames) {
     if (vk_pt_enabled() && frames) pt_log(frame, frames);
 }
-
-static int pt_outside(uint32_t key) { return !(key >> 31) && (key & PT_AFTER) == PT_AFTER; }
 
 static void pt_log(uint64_t frame, uint64_t frames) {
     typeof(pt_sum) s;

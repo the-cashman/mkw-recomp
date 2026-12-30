@@ -52,6 +52,9 @@ static const char *const c_name[C_N] = {
     "physical pool memory", "learned", "LEFT OUT", "restarted at the first draw", "restarted later", "clears kept",
     "clears LEFT OUT", "forced"};
 static int64_t cnt[C_N];
+static _Thread_local int last_why;
+
+const char *ph_why(void) { return c_name[last_why]; }   // of the pass begun last (MKW_PASS_TIMING=list)
 
 static void count(int c) { __atomic_add_fetch(&cnt[c], 1, __ATOMIC_RELAXED); }
 
@@ -155,7 +158,7 @@ int ph_pass_begin(VkExec *ex, int fresh) {
     }
     if (why < 0 && P->learn[(key >> 40) % PH_LEARN] == P->key) why = C_LEARNED;
     int out = why < 0;
-    count(out ? C_LEFT_OUT : why);
+    count(last_why = out ? C_LEFT_OUT : why);
     if (!out) reset(ex);
     P->force = 0, P->elided = (uint8_t)out, P->drew = 0;
     P->w0 = P->nw;
