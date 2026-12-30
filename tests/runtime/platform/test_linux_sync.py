@@ -1,8 +1,8 @@
 """The locks and condition variables of runtime/platform/linux_sync.c, cut from the source and run on real threads and futexes:
 
 - a lock keeps writers alone and readers apart from them, with or without the patience of plat_lock_patience.
-- a patient thread gets a lock held for a few microseconds without a futex wait; an impatient one sleeps; both sleep on a lock
-  that stays taken, so none burns a processor for long.
+- a thread with patience left spins on a taken lock and makes no futex wait; without any it sleeps, and with any it does in the
+  end, so none burns a processor for long.
 - with plat_cond_quiet a signal nobody waits for makes no system call; with a waiter it makes one, and no wake is lost in a
   ping-pong of two threads, with a timed wait too.
 - the count of waiters is back at zero when all have left, also after a wait that timed out.
@@ -43,7 +43,9 @@ HARNESS = r"""
 
 typedef struct { void *p; } PlatMutex;
 typedef struct { void *p; } PlatCond;
+static int pauses;
 static inline void plat_pause(void) {
+    __atomic_fetch_add(&pauses, 1, __ATOMIC_RELAXED);
 #if defined(__x86_64__)
     __builtin_ia32_pause();
 #endif
@@ -112,12 +114,15 @@ static void *pong(void *arg) {   // two threads hand turn to each other
     return NULL;
 }
 static uint64_t hold_ns;
-static int held;
-static void *holder(void *arg) {
+static int held, until_sleep;
+static void *holder(void *arg) {   // lets go hold_ns after the other thread slept, or spun 5,000 times: no guess when it came
     (void)arg;
     plat_mutex_lock(&m);
     __atomic_store_n(&held, 1, __ATOMIC_RELEASE);
     uint64_t t = plat_now_ns();
+    while (until_sleep ? !__atomic_load_n(&waits, __ATOMIC_RELAXED) : __atomic_load_n(&pauses, __ATOMIC_RELAXED) < 5000)
+        if (plat_now_ns() - t > 5000000000ull) exit(5);
+    t = plat_now_ns();
     while (plat_now_ns() - t < hold_ns) {}
     plat_mutex_unlock(&m);
     return NULL;
@@ -132,12 +137,12 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, i < 2 ? writer : reader, NULL);
         for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
         printf("%ld %d %d\n", shared, bad, m.p == 0);
-    } else if (!strcmp(what, "held")) {   // how many of 200 takes of a lock held for argv[3] ns slept
-        hold_ns = strtoull(argv[3], NULL, 10);
-        if (patient) plat_lock_patience(200);
+    } else if (!strcmp(what, "held")) {   // how many of 200 takes slept: patience in us, held until "sleep" or "spin" and ns more
+        plat_lock_patience((uint32_t)atoi(argv[2]));
+        until_sleep = !strcmp(argv[3], "sleep"), hold_ns = strtoull(argv[4], NULL, 10);
         int slept = 0;
         for (int i = 0; i < 200; i++) {
-            held = 0, waits = 0;
+            held = 0, waits = 0, pauses = 0;
             pthread_create(&t[0], NULL, holder, NULL);
             while (!__atomic_load_n(&held, __ATOMIC_ACQUIRE)) {}
             plat_mutex_lock(&m);
@@ -185,10 +190,10 @@ def test_writers_alone_and_readers_apart(exe: Path, patient: str) -> None:
     assert out(exe, "lock", patient) == [80000, 0, 1]
 
 
-def test_a_patient_thread_does_not_sleep_on_a_short_hold(exe: Path) -> None:
-    assert out(exe, "held", "0", "30000")[0] > 150
-    assert out(exe, "held", "1", "30000")[0] < 60  # (a busy machine may hold the holder up)
-    assert out(exe, "held", "1", "3000000")[0] > 150  # 3 ms: past its patience
+def test_a_patient_thread_spins_and_any_thread_sleeps_in_the_end(exe: Path) -> None:
+    assert out(exe, "held", "0", "sleep", "0") == [200]  # impatient: asleep long before 5,000 pauses
+    assert out(exe, "held", "4000000", "spin", "0") == [0]  # its patience not used up: it spins until the lock is free
+    assert out(exe, "held", "200", "sleep", "0") == [200]  # past its patience: asleep, not spinning for ever
 
 
 @pytest.mark.parametrize("quiet", ["0", "1"])
@@ -206,17 +211,17 @@ def test_the_log_of_long_waits_and_holds(exe: Path, tmp_path: Path, monkeypatch:
     log = tmp_path / "locks.out"
     monkeypatch.setenv("MKW_LOCK_PROF", "1")
     monkeypatch.setenv("MKW_LOCK_LOG", str(log))
-    assert out(exe, "held", "0", "300000")[0] > 150
+    assert out(exe, "held", "0", "sleep", "300000") == [200]
     rows = [line.split("\t") for line in log.read_text().splitlines()]
     waits, holds = ([r for r in rows if r[0] == kind] for kind in "WH")
-    assert len(waits) > 150 and len(holds) > 140  # the first hold is not known: the profile starts with a contention
+    assert (len(waits), len(holds)) == (200, 199)  # the first hold is not known: the profile starts with a contention
     assert len({r[4] for r in rows}) == 1  # one lock
     assert {r[3] for r in waits}.isdisjoint({r[3] for r in holds})  # the waiter and the holders
     assert all(len(r) > 5 for r in rows)  # the calls
-    assert sorted(int(r[2]) for r in holds)[len(holds) // 2] >= 300000
+    assert min(int(r[2]) for r in holds) >= 300000
 
 
 def test_no_log_without_the_switch(exe: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MKW_LOCK_LOG", str(tmp_path / "locks.out"))
-    out(exe, "held", "0", "300000")
+    out(exe, "held", "0", "sleep", "300000")
     assert not (tmp_path / "locks.out").exists()
