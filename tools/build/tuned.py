@@ -94,8 +94,9 @@ def game(args: argparse.Namespace, dest: Path, train: bool) -> None:
 def runtime(args: argparse.Namespace, dest: Path, train: bool) -> None:
     out = ROOT / "build/dist/linux/mkw"
     out.unlink(missing_ok=True)  # every --out writes this one file: another's newer one would pass for ours
-    flag = "-fprofile-generate" if train else "-flto=thin"
-    env = os.environ | {"MKW_RT_CFLAGS": f"-march={args.march} {flag}", "MKW_RT_LDFLAGS": f"-march={args.march} {flag}"}
+    flags = f"-march={args.march} " + ("-fprofile-generate" if train else "-flto=thin -fsplit-machine-functions")
+    link = "" if train else " -Wl,-mllvm,-enable-ext-tsp-block-placement"
+    env = os.environ | {"MKW_RT_CFLAGS": flags, "MKW_RT_LDFLAGS": flags + link}
     pgo = [] if train else ["--pgo", str(OUT / "runtime.profdata")]
     run(
         [
