@@ -978,6 +978,13 @@ static int vk_be_pool_map_virtual(pool_t *v, int n, const void *requests) {
 // registered in queue order, as releases are. Applied at once, a replay a few submits behind the game resolved a slot
 // to what the game registered there for a later frame: a target not rendered yet has no image and binds a stand-in
 // (the title's shadow map did the same between chunks, grabacion-paralela).
+// Do not turn it on for speed. (1) Its order can be wrong: a held submission (vk_be_submit_held) takes its place in the
+// queue before its commands are final, nearly every frame of a race, for 0.2 ms on average and up to 3.5. A slot
+// registered in that time stands behind the submission that may need it, which then samples the slot's old texture. Not
+// seen happening, and not ruled out. (2) It gains nothing: textures registered while a frame is recorded are no longer
+// uploaded inside its chunks (1,472 -> 0 in 20 s of Rainbow Road), but at the start of the next recording, where the
+// frame waits as well. In-run A/Bs with 24 karts, uploads between two recordings included: Moo Moo Meadows -0.24 +-1.14
+// ms a frame, Rainbow Road -0.15 +-0.48 (95 %, 7 pairs each; 30/12/2026).
 static int reg_queued(void) {
     static int on = -1;
     if (on < 0) on = cfg_get("MKW_REG_QUEUED") && atoi(cfg_get("MKW_REG_QUEUED"));
