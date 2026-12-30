@@ -265,6 +265,23 @@ int vk_texture_get_ready(const tex_t *t, const VkTexImage **out) {
     return ok;
 }
 
+// vk_texture_get for t's existing entry, on any thread: 0 when it has none. Only making one needs the thread that records
+// (entry_of's alias copy goes into its command buffer); an upload goes into the upload batch, as the chunk threads' do.
+int vk_texture_get_existing(const tex_t *t, const VkTexImage **out) {
+    TexKey k;
+    make_key(t, &k);
+    lock();
+    Tex *e = nvn_hm_get(&by_key, &k);
+    if (e) {
+        entry_of(t);   // (it exists: used and named again)
+        make_fresh(e), e->seen = submit_epoch;
+        if (vk_guard_on()) vk_guard_note(&e->use);
+        *out = &e->pub;
+    }
+    unlock();
+    return e != NULL;
+}
+
 // Small render targets and pitch textures the CPU reads without NVN's invalidate (vk_texture_write_back_small);
 // small_pending: one may be dirty.
 int small_pending;
