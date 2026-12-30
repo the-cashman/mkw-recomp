@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -87,6 +88,9 @@ def main() -> None:
     ap.add_argument("--courses", default=COURSES)
     ap.add_argument("--march", default="native")
     ap.add_argument("--gen", help="the generated C, as the box sees it (default: made from --exefs, 0.9 GB)")
+    ap.add_argument(
+        "--jobs", type=int, default=1, help="runners at a time; above 1 only when they queue the races themselves"
+    )
     ap.add_argument("--no-radv", action="store_true")
     ap.add_argument("--keep-raw", action="store_true", help="the races' files stay in build/tuned/raw")
     args = ap.parse_args()
@@ -100,7 +104,8 @@ def main() -> None:
         step("counting driver", [sys.executable, str(RADV), "build", str(TUNED / "train/radv"), "--train", "--force",
                                  "--march", args.march])  # fmt: skip
     same_id(TUNED / "train")
-    raws = [p for c in args.courses.split(",") for p in race(args, c, icd)]
+    with ThreadPoolExecutor(args.jobs) as pool:
+        raws = [p for r in pool.map(lambda c: race(args, c, icd), args.courses.split(",")) for p in r]
     rel = [str(p.relative_to(ROOT)) for p in raws]
     ours = [p for p in rel if not Path(p).name.startswith("radv-")]
     step("tuned runtime and library", [*tuned, "build", *common, "--raw", *ours])
