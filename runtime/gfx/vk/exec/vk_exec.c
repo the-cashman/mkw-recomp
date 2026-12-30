@@ -989,6 +989,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
         vk_mem_mirror_begin();
         simtrace("m0", fence, 0, 0);
         int ahead = !vk_sim_on() && vk_exec_par_ahead(ex, handles, n, (op_timing > 0 && !par_draw_times()) || pt_on > 0);
+        if (ahead) vk_mem_shadow_ahead(fence);
         vk_usnap_begin(game, ngame, fence, ahead);
     }
     if (n) simtrace("ub", fence, 0, 0);   // MKW_SIMTRACE: the mirror and uniform snapshot of the submit are made
