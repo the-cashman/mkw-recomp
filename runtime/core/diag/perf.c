@@ -8,6 +8,7 @@
 #include "benchmark.h"
 #include "cfg.h"
 #include "flight.h"
+#include "gamelib_b.h"
 #include "gfx.h"
 #include "host.h"
 #include "perfmon.h"
@@ -304,6 +305,7 @@ void perf_present(uint64_t frame) {
     bench_frame(d);
     simtrace("pr", frame, 0, 0);
     ab_b += rt_ab();
+    rt_gamelib_frame();
     cpu_placement();
     if (__atomic_load_n(&overlay, __ATOMIC_RELAXED))   // the overlay's only cost while it is off: this branch
         perfmon_frame(now, d, frame_ns, rep, __atomic_load_n(&counts[PERF_CNT_TEX_UP], __ATOMIC_RELAXED));
