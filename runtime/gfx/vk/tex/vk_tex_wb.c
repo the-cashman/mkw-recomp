@@ -43,8 +43,8 @@ static int still_listed(const Tex *e, uint64_t addr) {
     return 0;
 }
 
-// hit: oldest render first. Called holding the texture lock once (lock()), which it leaves and takes again.
-static void write_back_hits(Tex **hit, int k) {
+// The copies out of hit's images (oldest render first), in the upload batch or in cb; the texture lock held.
+static int hits_record(Tex **hit, int k, WbRead **out, VkCommandBuffer cb) {
     WbRead *rs = NULL;
     int n = 0, cap = 0;
     for (int i = 0; i < k; i++) {
@@ -64,17 +64,16 @@ static void write_back_hits(Tex **hit, int k) {
                 w->r = (NVNcopyRegion){.width = (int)mip(d->width, nl),
                                        .height = d->target == 0 || d->target == 3 ? 1 : (int)mip(d->height, nl),
                                        .depth = is3d ? (int)mip(d->depth, nl) : 1};
-                if (region_of(&e->t, &v, &w->r, 0, 0, &w->g) && image_read_record(e, &w->g, &w->r, &w->rd)) n++;
+                if (region_of(&e->t, &v, &w->r, 0, 0, &w->g) && image_read_record(e, &w->g, &w->r, &w->rd, cb)) n++;
             }
         if (n == n0) e->gpu_dirty = 0;   // nothing of it can be read back (ASTC, packed depth-stencil)
     }
-    if (!n) {
-        free(rs);
-        return;
-    }
-    unlock();
-    vk_upload_flush(1);
-    lock();
+    *out = rs;
+    return n;
+}
+
+// Those copies done: their rows to storage; the texture lock held.
+static void hits_finish(WbRead *rs, int n) {
     for (int i = 0; i < n; i++) {   // all checked first: the writes below are CPU writes to the storage
         WbRead *w = &rs[i];
         if (!still_listed(w->e, w->addr)) continue;   // destroyed meanwhile
@@ -89,6 +88,18 @@ static void write_back_hits(Tex **hit, int k) {
         if (buf) storage_texels(&w->e->t, &w->g, &w->r, buf, 1), free(buf);
     }
     free(rs);
+}
+
+// hit: oldest render first. Called holding the texture lock once (lock()), which it leaves and takes again.
+static void write_back_hits(Tex **hit, int k) {
+    WbRead *rs;
+    int n = hits_record(hit, k, &rs, VK_NULL_HANDLE);
+    if (n) {
+        unlock();
+        vk_upload_flush(1);
+        lock();
+    }
+    hits_finish(rs, n);
 }
 
 // Mirrored textures overlapping [addr, addr+size) that the GPU wrote since their last write-back.
@@ -174,9 +185,38 @@ void vk_texture_write_back(uint64_t addr, uint64_t size) {
 // wrong, then 0).
 int vk_texture_small_dirty(void) { return __atomic_load_n(&small_pending, __ATOMIC_ACQUIRE); }
 
-void vk_texture_write_back_small(uint64_t fence) {
-    plat_mutex_lock(&wb_lock);
-    lock();
+// Each of those once (the first 40): what a cut copies out, or a wait of the game was for (vk_backend.c). Texture lock
+// or owned_lock held.
+static void small_note(const Tex *e) {
+    static struct { uint64_t addr; uint32_t w, h; } seen[40];
+    static int n;
+    for (int i = 0; i < n; i++)
+        if (seen[i].addr == e->pub.addr && seen[i].w == (uint32_t)e->t.d.width && seen[i].h == (uint32_t)e->t.d.height) return;
+    if (n == 40) return;
+    seen[n].addr = e->pub.addr, seen[n].w = (uint32_t)e->t.d.width, seen[n++].h = (uint32_t)e->t.d.height;
+    rt_log("vk: small or pitch target the CPU may read: %#llx %ux%u format %#x, %llu bytes%s, rendered by %llu",
+           (unsigned long long)e->pub.addr, e->t.d.width, e->t.d.height, e->t.d.format, (unsigned long long)e->t.L.size,
+           nvn_tex_is_linear(&e->t.d) ? " (pitch)" : "", (unsigned long long)e->gpu_fence);
+}
+
+// The newest submission up to fence that rendered into one of those not written back yet; 0: none.
+uint64_t vk_texture_small_fence(uint64_t fence) {
+    uint64_t f = 0;
+    plat_mutex_lock_shared(&owned_lock);
+    for (int i = 0; i < nowned; i++) {
+        const Tex *e = owned[i];
+        uint64_t g = __atomic_load_n(&e->gpu_fence, __ATOMIC_RELAXED);
+        if (!__atomic_load_n(&e->gpu_dirty, __ATOMIC_RELAXED) || g > fence || !wb_at_fence(&e->t.d, e->t.L.size)) continue;
+        if (g > vk_sync_game_done()) small_note(e);
+        if (g > f) f = g;
+    }
+    plat_mutex_unlock_shared(&owned_lock);
+    return f;
+}
+
+// Texture lock held: those rendered by work up to fence that the CPU has not rewritten since, oldest render first, *out
+// malloc'd; small_pending stays set while a later one waits. *seen: with those it rewrote.
+static int small_hits(uint64_t fence, Tex ***out, int *seen) {
     __atomic_store_n(&small_pending, 0, __ATOMIC_RELAXED);
     plat_mutex_lock_shared(&owned_lock);
     int n = 0, later = 0;
@@ -202,6 +242,49 @@ void vk_texture_write_back_small(uint64_t fence) {
             Tex *x = hit[j];
             hit[j] = hit[j - 1], hit[j - 1] = x;
         }
+    *out = hit, *seen = n;
+    return k;
+}
+
+// MKW_FENCE_CUT: the write-back at a cut of the submission being recorded. Made after the game's fence wait, as below,
+// the copies went to the queue behind the rest of that submission, and the game waited for the upscaler all the same.
+typedef struct { WbRead *rs; int n; } SmallCut;
+
+static void small_cut_done(void *arg) {   // completion thread: the copies are done
+    SmallCut *s = arg;
+    plat_mutex_lock(&wb_lock);
+    lock();
+    hits_finish(s->rs, s->n);
+    unlock();
+    plat_mutex_unlock(&wb_lock);
+    free(s);
+}
+
+int vk_texture_small_cut(VkCommandBuffer cb, uint64_t fence) {
+    if (!vk_texture_small_dirty()) return 0;
+    Tex **hit;
+    int n, k;
+    lock();
+    k = small_hits(fence, &hit, &n);
+    SmallCut *s = k ? malloc(sizeof *s) : NULL;
+    if (k && !s) rt_fatal("vk: out of memory for a texture write-back");
+    for (int i = 0; i < k; i++) small_note(hit[i]);
+    if (s) s->n = hits_record(hit, k, &s->rs, cb);
+    // Until they are written they stay dirty: a wait on the submission before finds them again.
+    if (s && s->n) __atomic_store_n(&small_pending, 1, __ATOMIC_RELEASE);
+    unlock();
+    free(hit);
+    if (!s) return 0;
+    k = s->n;
+    vk_completion_add_game(fence, small_cut_done, s);
+    return k;
+}
+
+void vk_texture_write_back_small(uint64_t fence) {
+    plat_mutex_lock(&wb_lock);
+    lock();
+    Tex **hit;
+    int n, k = small_hits(fence, &hit, &n);
     static volatile int32_t n_pitch;   // (before the write-back, which leaves the lock: a hit may be gone after it)
     for (int i = 0; i < k; i++)
         if (hit[i]->t.L.size > WB_SMALL)
