@@ -32,6 +32,7 @@ static int64_t frame_ab_clock_us(void) { return ab_clock; }
 static int64_t frame_step_world_us(void) { return world_step; }
 static uint64_t plat_now_ns(void) { return 2000000; }
 static int rt_ab(void) { return 1; }
+static int rt_gamelib_side(void) { return -1; }   // no other build of the game code
 static int cpuctr_on(void) { return 0; }
 static void cpuctr_take(uint64_t v[CPUCTR_N][CPUCTR_V]) { (void)v; }
 static FILE *out;
