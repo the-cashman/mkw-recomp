@@ -73,6 +73,7 @@ typedef struct {
 typedef struct { PoolRec *r; uint64_t lo, hi, boff; int ci, next, early; } MJob;   // early: merged at a part (mmerge_early)
 
 int mmerge_mode = -1;              // MKW_MIRROR_MERGE (rt_knob)
+int mmerge_map_check;              // MKW_MMERGE_MAP=check
 int mmerge_all;                    // MKW_MIRROR_MERGE_ALL (rt_knob): shadowed pools too (vk_mem_mirror.c merged)
 static uint64_t (*early_rg)[2];    // replay thread: mmerge_early_ranges
 static int nearly_rg, cearly_rg;
@@ -111,6 +112,24 @@ static VkBufferCopy *regions;
 static int cregions;
 // since the last summary
 static uint64_t s_jobs, s_bytes, s_base_bytes, s_fallback, s_dispatches, s_notes, s_early_jobs, s_early_pages;
+// MKW_MMERGE_MAP (default 0; "ab"; "check": 1, and what the map leaves out is compared all the same, vk_mem_merge.c): which
+// 4 KiB pieces of its jobs a submission's merge changed, a uint each, filled in VRAM and copied to a slot of host memory.
+// After the fence the write-back of a shadowed range (vk_gpu_written) compared all of it with its base: 16 MB a frame of a
+// 24-kart Grand Prix, of which the GPU had changed 0.16 (0.58 ms of the game's wait). With the map it only looks at the
+// pages a changed piece touches. A page is left out only when the submission's jobs cover the whole range and nothing else
+// wrote the shadow there: a write straight into a pool's shadow marks the pool (vk_mem_gpu_wrote, PoolRec.direct), and a
+// job copied whole, one merged at an earlier part or a merge past MAP_UNITS has no map, so its range is compared as before.
+#define MAP_SLOTS 64
+#define MAP_UNITS 16384u
+typedef struct { const PoolRec *r; uint64_t lo, hi; uint32_t w0; } MapJob;   // bytes of the pool, its first word's number
+static struct { uint64_t fence; MapJob *j; int n, cap; } maps[MAP_SLOTS];    // map_lock; j by pool and start
+static PlatMutex map_lock = PLAT_MUTEX_INIT;
+static uint32_t map_at;            // mm_lock: the next slot
+static int map_mode;
+static VkBuffer hbuf;
+static VmaAllocation halloc;
+static const uint32_t *hmap;       // MAP_SLOTS of MAP_UNITS
+static volatile int64_t s_map_hit, s_map_miss;   // ranges written back with a map, without one
 static volatile int64_t s_changed, s_kept;     // census, added at the fences
 static void tq_log(char *out, size_t n, double f);
 
@@ -160,7 +179,8 @@ static int arena_alloc(MSub *s, int kind, uint64_t size, uint64_t align, uint64_
             int host = kind == 1;
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n,
                                      .usage = host ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                                                   : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+                                                   : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
             VmaAllocationCreateInfo ai = {.usage = host ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                           .flags = host ? VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
                                                               VMA_ALLOCATION_CREATE_MAPPED_BIT : 0};
@@ -192,7 +212,7 @@ static VkDescriptorSet set_alloc(MSub *s) {
         VkDescriptorPool dp = VK_NULL_HANDLE;
         if (ndspare) dp = dspare[--ndspare];
         else {
-            VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DSETS * (3 * MAXP + MAXC + 2)};
+            VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DSETS * (3 * MAXP + MAXC + 3)};
             VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = DSETS,
                                              .poolSizeCount = 1, .pPoolSizes = &ps};
             if (vkCreateDescriptorPool(c->device, &pi, NULL, &dp) != VK_SUCCESS) return VK_NULL_HANDLE;
@@ -265,21 +285,21 @@ void mmerge_init(VkCtx *c) {
     const VkPhysicalDeviceLimits *l = &c->props.limits;
     if (!c->has_8bit_storage) why = "no storageBuffer8BitAccess";
     else if (!c->has_ssbo_nonuniform) why = "no non-uniform storage buffer indexing or partially bound descriptors";
-    else if (l->maxPerStageDescriptorStorageBuffers < 3 * MAXP + MAXC + 2 ||
-             l->maxDescriptorSetStorageBuffers < 3 * MAXP + MAXC + 2)
+    else if (l->maxPerStageDescriptorStorageBuffers < 3 * MAXP + MAXC + 3 ||
+             l->maxDescriptorSetStorageBuffers < 3 * MAXP + MAXC + 3)
         why = "too few storage buffer descriptors per set";
-    VkDescriptorSetLayoutBinding b[6];
-    VkDescriptorBindingFlags bf[6];
-    for (int i = 0; i < 6; i++) {
+    VkDescriptorSetLayoutBinding b[7];
+    VkDescriptorBindingFlags bf[7];
+    for (int i = 0; i < 7; i++) {
         uint32_t n = i == 1 ? MAXC : i < 4 ? MAXP : 1;
         b[i] = (VkDescriptorSetLayoutBinding){.binding = (uint32_t)i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                               .descriptorCount = n, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
         bf[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;   // a set binds the submission's pools and chunks only
     }
     VkDescriptorSetLayoutBindingFlagsCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-                                                      .bindingCount = 6, .pBindingFlags = bf};
+                                                      .bindingCount = 7, .pBindingFlags = bf};
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .pNext = &fi,
-                                           .bindingCount = 6, .pBindings = b};
+                                           .bindingCount = 7, .pBindings = b};
     VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
     VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                      .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
@@ -298,6 +318,22 @@ void mmerge_init(VkCtx *c) {
         VmaAllocationInfo info;
         if (vmaCreateBuffer(c->vma, &bi, &ai, &cbuf, &calloc_, &info) != VK_SUCCESS) why = "no census buffer";
         else cmap = info.pMappedData, memset(cmap, 0, (size_t)bi.size), vmaFlushAllocation(c->vma, calloc_, 0, VK_WHOLE_SIZE);
+    }
+    const char *mv = cfg_get("MKW_MMERGE_MAP");
+    mmerge_map_check = mv && !strcmp(mv, "check");
+    map_mode = mmerge_map_check ? 1 : rt_knob("MMERGE_MAP", "0");
+    if (!why && map_mode) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                 .size = (uint64_t)MAP_SLOTS * MAP_UNITS * sizeof(uint32_t),
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                                               VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        if (vmaCreateBuffer(c->vma, &bi, &ai, &hbuf, &halloc, &info) != VK_SUCCESS) map_mode = 0;
+        else hmap = info.pMappedData;
+        rt_log("mem: the merge tells which pages it changed%s%s (MKW_MMERGE_MAP)", !map_mode ? ": no memory for it" : "",
+               map_mode == 2 ? " in the B blocks" : mmerge_map_check ? ", checked" : "");
     }
     if (why) return rt_log("mem: mirror write-backs copy whole ranges: the merge by bytes is off (%s)", why);
     align_ = l->minStorageBufferOffsetAlignment > 4 ? (int)l->minStorageBufferOffsetAlignment : 4;
@@ -328,6 +364,8 @@ void mmerge_shutdown(VkCtx *c) {
         vkDestroyPipelineLayout(c->device, layout, NULL);
         vkDestroyDescriptorSetLayout(c->device, dsl, NULL);
         vmaDestroyBuffer(c->vma, cbuf, calloc_);
+        if (hbuf) vmaDestroyBuffer(c->vma, hbuf, halloc);
+        hbuf = VK_NULL_HANDLE, hmap = NULL, map_mode = 0;
         ready = 0;
     }
     plat_mutex_unlock(&mm_lock);
@@ -605,30 +643,122 @@ static int job_cmp(const void *x, const void *y) {   // pools in order, then by 
     return a->lo < b->lo ? -1 : a->lo > b->lo;
 }
 
-// mm_lock held: jobs idx[0..n), all with a base, merged into the pool in one dispatch (census: counted in slot).
-// Returns the commands recorded.
-static int merge_jobs(VkCommandBuffer cb, MSub *s, const int *idx, int n, uint32_t slot, int census) {
+// MKW_MMERGE_MAP, mm_lock held: room for the map of n jobs (idx, by pool and start) of words words in s's device memory
+// (*buf at *off), zeroed in cb; its slot of host memory, -1: none.
+static int map_begin(VkCommandBuffer cb, MSub *s, const int *idx, const uint32_t *w0, int n, uint32_t words, uint64_t fence,
+                     VkBuffer *buf, uint64_t *off) {
+    if (!map_mode || !RT_KNOB_ON(map_mode) || !hmap || words > MAP_UNITS * 1024) return -1;
+    uint64_t size = (uint64_t)((words + 1023) / 1024) * sizeof(uint32_t);
+    int di = arena_alloc(s, 2, size, (uint64_t)align_, off);
+    if (di < 0) return -1;
+    *buf = s->dtable.c[di].buf;
+    int slot = (int)(map_at++ % MAP_SLOTS);
+    plat_mutex_lock(&map_lock);
+    __typeof__(maps[0]) *m = &maps[slot];
+    while (m->cap < n) vk_mem_grow((void **)&m->j, &m->cap, sizeof *m->j);
+    m->fence = fence, m->n = n;
+    for (int i = 0; i < n; i++) m->j[i] = (MapJob){jobs[idx[i]].r, jobs[idx[i]].lo, jobs[idx[i]].hi, w0[i]};
+    plat_mutex_unlock(&map_lock);
+    vkCmdFillBuffer(cb, *buf, *off, size, 0);
+    barrier(cb, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    return slot;
+}
+
+// The dispatch recorded: its map to the slot. The caller's barrier after the merge makes the copy visible to the host.
+static void map_end(VkCommandBuffer cb, int slot, VkBuffer buf, uint64_t off, uint32_t words) {
+    barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_READ_BIT);
+    VkBufferCopy r = {off, (uint64_t)slot * MAP_UNITS * sizeof(uint32_t), (uint64_t)((words + 1023) / 1024) * sizeof(uint32_t)};
+    vkCmdCopyBuffer(cb, buf, hbuf, 1, &r);
+}
+
+// Bytes [lo, hi) of r in the n jobs j (by pool and start) with map chg: sets the bit of each guest page, counted from
+// page0, that a changed piece touches; the bytes the jobs cover.
+static uint64_t map_pages(const MapJob *j, int n, const uint32_t *chg, const PoolRec *r, uint64_t lo, uint64_t hi,
+                          uint64_t page0, uint64_t *mask) {
+    int a = 0, b = n;
+    while (a < b) {   // the first job of r that ends past lo (its jobs are disjoint)
+        int m = (a + b) / 2;
+        if ((uintptr_t)j[m].r < (uintptr_t)r || (j[m].r == r && j[m].hi <= lo)) a = m + 1;
+        else b = m;
+    }
+    uint64_t covered = 0;
+    for (; a < n && j[a].r == r && j[a].lo < hi; a++) {
+        uint64_t x = j[a].lo > lo ? j[a].lo : lo, y = j[a].hi < hi ? j[a].hi : hi, alo = j[a].lo & ~3ull;
+        covered += y - x;
+        for (uint64_t u = (j[a].w0 + (x - alo) / 4) / 1024, e = (j[a].w0 + (y - 1 - alo) / 4) / 1024; u <= e; u++) {
+            if (!chg[u]) continue;
+            // the piece's words, as bytes of the pool, within [x, y)
+            uint64_t p = u * 1024 > j[a].w0 ? alo + (u * 1024 - j[a].w0) * 4 : alo, q = alo + ((u + 1) * 1024 - j[a].w0) * 4;
+            if (p < x) p = x;
+            if (q > y) q = y;
+            for (uint64_t k = ((r->import_lo + p) >> 12) - page0; k <= ((r->import_lo + q - 1) >> 12) - page0; k++)
+                mask[k / 64] |= 1ull << (k % 64);
+        }
+    }
+    return covered;
+}
+
+// The write-back of guest range [addr, addr+size) of r for submission fence, whose GPU work is done: 1 and in mask (a bit
+// per guest page from addr's, zeroed here) the pages its merges may have changed; 0: not known, all of them.
+int mmerge_map(const PoolRec *r, uint64_t addr, uint64_t size, uint64_t fence, uint64_t *mask, int words) {
+    if (!map_mode || !fence) return 0;
+    memset(mask, 0, sizeof *mask * (size_t)words);
+    int all = 0;
+    if (__atomic_load_n(&r->direct, __ATOMIC_ACQUIRE) < fence) {
+        plat_mutex_lock_shared(&map_lock);
+        for (int s = 0; s < MAP_SLOTS; s++) {
+            if (maps[s].fence != fence) continue;
+            uint64_t at = (uint64_t)s * MAP_UNITS;
+            vmaInvalidateAllocation(vk_ctx()->vma, halloc, at * sizeof(uint32_t), MAP_UNITS * sizeof(uint32_t));
+            all |= map_pages(maps[s].j, maps[s].n, hmap + at, r, addr - r->import_lo, addr - r->import_lo + size, addr >> 12,
+                             mask) == size;
+        }
+        plat_mutex_unlock_shared(&map_lock);
+    }
+    __atomic_add_fetch(all ? &s_map_hit : &s_map_miss, 1, __ATOMIC_RELAXED);
+    return all;
+}
+
+// mm_lock held: jobs idx[0..n), all with a base, merged into the pool in one dispatch (census: counted in slot; fence not
+// 0: idx is by pool and start and the merge gets a map, MKW_MMERGE_MAP). Returns the commands recorded.
+static int merge_jobs(VkCommandBuffer cb, MSub *s, const int *idx, int n, uint32_t slot, int census, uint64_t fence) {
     MTable tb;
     VkDescriptorSet ds = table_alloc(s, (uint64_t)n * sizeof(MEntry), &tb) ? set_alloc(s) : VK_NULL_HANDLE;
     if (!ds) rt_fatal("vk: the mirror merge could not record its merges (MKW_MIRROR_MERGE=0 avoids it)");
     MEntry *t = tb.map;
     uint32_t words = 0;
+    static uint32_t *w0;   // each job's first word
+    static int cw0;
+    while (cw0 < n) vk_mem_grow((void **)&w0, &cw0, sizeof *w0);
     for (int i = 0; i < n; i++) {
         const MJob *j = &jobs[idx[i]];
+        w0[i] = words;
         uint64_t alo = j->lo & ~3ull, hi4 = (j->hi + 3) & ~3ull;
         t[i] = (MEntry){(uint32_t)j->lo, (uint32_t)j->hi, (uint32_t)j->boff, words, (uint32_t)j->r->mm_idx | (uint32_t)j->ci << 16};
         words += (uint32_t)((hi4 - alo) / 4);
     }
     table_send(cb, s, &tb);
+    VkBuffer mb = VK_NULL_HANDLE;
+    uint64_t moff = 0;
+    int ms = fence ? map_begin(cb, s, idx, w0, n, words, fence, &mb, &moff) : -1;
     set_write(s, ds, 1, slot, tb.dbuf, tb.doff, tb.size);
+    if (ms >= 0) {
+        VkDescriptorBufferInfo di = {mb, moff, (uint64_t)((words + 1023) / 1024) * sizeof(uint32_t)};
+        VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 6,
+                                  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &di};
+        vkUpdateDescriptorSets(vk_ctx()->device, 1, &w, 0, NULL);
+    }
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_merge);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &ds, 0, NULL);
-    uint32_t pc[3] = {(uint32_t)n, words, (uint32_t)census};
+    uint32_t pc[3] = {(uint32_t)n, words, (uint32_t)(census != 0) | (ms >= 0 ? 2u : 0u)};
     vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
     uint32_t groups = (words + 2047) / 2048;   // as in bases_record
     vkCmdDispatch(cb, groups < 1024 ? groups : 1024, 1, 1);
+    if (ms >= 0) map_end(cb, ms, mb, moff, words);
     s_dispatches++;
-    return 6;
+    return ms >= 0 ? 10 : 6;
 }
 
 // MKW_EARLY_PART (memory_early_sub.c), sending a part of fence whose commands hold its first ops ops: of the guest
@@ -672,7 +802,7 @@ int mmerge_early(VkCommandBuffer cb, uint64_t *pages, int n, uint64_t fence, uin
         }
         barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        merge_jobs(cb, cur, order, nsel, cur->id % CENSUS_SLOTS, 0);
+        merge_jobs(cb, cur, order, nsel, cur->id % CENSUS_SLOTS, 0, 0);
         barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                 VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
@@ -728,7 +858,7 @@ int mmerge_end(VkCommandBuffer cb, uint64_t fence, uint64_t *bytes) {
             if (k) vkCmdCopyBuffer(cb, j0->r->mbuf, j0->r->buf, (uint32_t)k, regions), rec++;
         }
         if (nm) {
-            rec += merge_jobs(cb, s, order, nm, slot, census_on);
+            rec += merge_jobs(cb, s, order, nm, slot, census_on, fence);
             vk_exec_draw_forget();   // the compute pipeline and set bound here are not the recorder's
             if (census_on) {
                 CensusCb *cc = malloc(sizeof *cc);
@@ -768,6 +898,9 @@ void mmerge_log(char *out, size_t n, double f) {
                      "%.1f copied whole", jb / f, nd / f, nn / f, by / f / M, bb / f / M, fb / f);
     if ((ej || ep) && k > 0 && (size_t)k < n)
         k += snprintf(out + k, n - (size_t)k, ", at a part %.2f jobs for %.2f pages read early (MKW_EARLY_PART)", ej / f, ep / f);
+    if (map_mode && k > 0 && (size_t)k < n)
+        k += snprintf(out + k, n - (size_t)k, ", written back %.1f ranges with their map, %.1f without (MKW_MMERGE_MAP)",
+                      plat_xchg64(&s_map_hit, 0) / f, plat_xchg64(&s_map_miss, 0) / f);
     if (census_on && k > 0 && (size_t)k < n)
         k += snprintf(out + k, n - (size_t)k, ", census: GPU changed %.3f MiB, CPU bytes kept %.1f KiB (MKW_MIRROR_MERGE_CENSUS)",
                  plat_xchg64(&s_changed, 0) / f / M, plat_xchg64(&s_kept, 0) / f / 1024.0);

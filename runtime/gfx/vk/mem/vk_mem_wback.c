@@ -249,7 +249,9 @@ void vk_gpu_written(uint64_t addr, uint64_t size) {
             int copied = 0;
             if (mbase) {   // merged: the GPU's bytes now, the CPU's stay
                 mem_early_wb_check(addr, size, wf);   // MKW_EARLY_READ_DRY: a later writer running meanwhile
-                wb = merge_back(addr, size, r->smap + (addr - r->import_lo), mbase, lazy);
+                uint64_t mask[MAP_WORDS];
+                int known = size <= MERGE_MAX && mmerge_map(r, addr, size, wf, mask, MAP_WORDS);
+                wb = merge_back(addr, size, r->smap + (addr - r->import_lo), mbase, lazy, known ? mask : NULL);
                 if (lazy) lazy_free(lazy);
                 else free(mbase);
                 if (watch_hi) watch_event("write-back merged", addr, addr + size, 0, wb);
@@ -337,7 +339,7 @@ static int wb_ahead(uint64_t lo, uint64_t hi, uint64_t fence) {
         uint8_t *base = e->mbase + (a - e->lo);
         shadow_inval(e->pool, a, b);
         if (e->lazy) lazy_materialize(e->lazy, a, b);
-        s_wb_bytes += merge_back(a, b - a, s, base, NULL);
+        s_wb_bytes += merge_back(a, b - a, s, base, NULL, NULL);
         memcpy(base, s, b - a);   // the fence's write-back finds nothing changed: the CPU's writes from now on stay
         if (e->lazy && lazy_check(e->lazy)) memcpy(lazy_check(e->lazy) + (a - e->lo), s, b - a);
         if (e->dhi <= e->dlo) e->dlo = a, e->dhi = b;

@@ -149,3 +149,53 @@ def test_covered_notes_use_shared_lock_only(exe: Path) -> None:
     last = r.stdout.splitlines()[-1].split()
     assert int(last[3]) == 6  # all 6 notes checked shared first
     assert int(last[4]) == 2  # only the 2 new ranges took exclusive mm_lock
+
+
+MAP = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef struct PoolRec { uint64_t import_lo; } PoolRec;
+#include "map.inc"
+
+int main(int argc, char **argv) {   // LO HI PIECE...: two pools' jobs, the changed pieces of 1024 words
+    static PoolRec pool[2] = {{0x10000000}, {0x20000800}};   // the second starts in the middle of a page
+    PoolRec *a = &pool[0], *b = &pool[1];   // by address, as the jobs are sorted
+    // words 0-1535, 1536-1537, 1538-3585 and 3586-5633
+    MapJob j[] = {{a, 0, 6144, 0}, {a, 8193, 8199, 1536}, {b, 0, 8192, 1538}, {b, 8192, 16384, 3586}};
+    uint32_t chg[6] = {0};
+    for (int i = 3; i < argc; i++) chg[atoi(argv[i])] = 1;
+    uint64_t lo = strtoull(argv[1], 0, 0), hi = strtoull(argv[2], 0, 0), mask[2] = {0};
+    const PoolRec *r = lo >= b->import_lo ? b : a;
+    uint64_t n = map_pages(j, 4, chg, r, lo - r->import_lo, hi - r->import_lo, lo >> 12, mask);
+    printf("%d %#llx\n", n == hi - lo, (unsigned long long)mask[0]);
+    return 0;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def map_exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    cut = srccut.between(SOURCE, "typedef struct { const PoolRec *r; uint64_t lo, hi; uint32_t w0; } MapJob;", "static struct { uint64_t fence; MapJob")
+    cut += srccut.function(SOURCE, "static uint64_t map_pages(")
+    return srccut.build(tmp_path_factory.mktemp("mmap"), MAP, {"map.inc": cut})
+
+
+@pytest.mark.parametrize(
+    ("args", "says"),
+    [
+        (("0x10000000", "0x10001800", "0"), "1 0x1"),  # words 0-1023: the first page
+        (("0x10000000", "0x10001800", "1"), "1 0x2"),  # 1024-1535: the second (the piece goes on in other jobs)
+        (("0x10000000", "0x10001800"), "1 0"),  # nothing changed
+        (("0x10000000", "0x10001800", "2", "3"), "1 0"),  # other jobs' pieces
+        (("0x10000000", "0x10002000", "0"), "0 0x1"),  # its end is in no job: not known
+        (("0x10002001", "0x10002007", "1"), "1 0x1"),  # a range inside a word's bytes
+        (("0x20000800", "0x20004800", "1"), "1 0x1"),  # words 1538-2047: bytes 0-2039 of the pool, in its first page
+        (("0x20000800", "0x20004800", "2"), "1 0x3"),  # 2048-3071: 2040-6135, over the page's end
+        (("0x20000800", "0x20004800", "3"), "1 0x6"),  # 3072-4095, in both of its jobs
+        (("0x20001000", "0x20002000", "1", "5"), "1 0"),  # a part of the range: only what falls in it
+    ],
+)
+def test_the_map_gives_the_pages_a_merge_changed(map_exe: Path, args: tuple[str, ...], says: str) -> None:
+    r = srccut.run(map_exe, *args)
+    assert (r.returncode, r.stdout.strip()) == (0, says), r.stderr
