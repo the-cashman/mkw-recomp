@@ -257,18 +257,18 @@ static void save_shot(const tex_t *t, const char *path) {
 
 // MKW_SHOTS=lo-hi:step [MKW_SHOTS_DIR=dir]: every step-th present in [lo, hi] saved as <dir>/f<n>.png (n the
 // present), box-filtered to 480x270; MKW_SHOTS=w<lo>-<hi>:<step> takes them by world-clock seconds instead, the first
-// present at or after each step (full size with MKW_SHOTS_FULL=1), for finding short glitches. Pipeline builds stay asynchronous, so the
-// pictures show what a player sees.
+// present at or after each step (full size with MKW_SHOTS_FULL=1), for finding short glitches; <step>x<n> takes n presents in a
+// row there, for flicker. Pipeline builds stay asynchronous, so the pictures show what a player sees.
 static void series_shot(const tex_t *t, uint64_t n) {
     static int parsed;
     static unsigned long long lo, hi, step, next;
     static const char *dir;
-    static int full, world;
+    static int full, world, burst = 1, left;
     if (!parsed) {
         full = cfg_get("MKW_SHOTS_FULL") != NULL;
         const char *e = cfg_get("MKW_SHOTS");
         double wl, wh, ws;
-        if (e && e[0] == 'w' && sscanf(e + 1, "%lf-%lf:%lf", &wl, &wh, &ws) == 3 && ws > 0)   // world-clock seconds
+        if (e && e[0] == 'w' && sscanf(e + 1, "%lf-%lf:%lfx%d", &wl, &wh, &ws, &burst) >= 3 && ws > 0)   // world-clock seconds
             world = 1, lo = (unsigned long long)(wl * 1e6), hi = (unsigned long long)(wh * 1e6),
             step = (unsigned long long)(ws * 1e6), next = lo;
         else if (!e || sscanf(e, "%llu-%llu:%llu", &lo, &hi, &step) != 3 || !step) hi = 0;
@@ -278,7 +278,9 @@ static void series_shot(const tex_t *t, uint64_t n) {
     }
     if (world) {   // the first present at or after each step of the world clock
         int64_t w = frame_step_world_us();
-        if (w < 0 || (unsigned long long)w < next || next > hi) return;
+        if (left > 0) left--;
+        else if (w < 0 || (unsigned long long)w < next || next > hi) return;
+        else left = burst - 1;
         while (next <= (unsigned long long)w) next += step;
     } else if (n < lo || n > hi || (n - lo) % step) {
         return;
