@@ -116,12 +116,14 @@ void shadow_fill(PoolRec *r) {
 int early_mode = -1;
 static int32_t sync_wants;   // syncs waiting for shadow_lock: the early thread lets them in before taking the next pool
 
-// MKW_SHADOW_AHEAD (default 1; "ab"; with the early syncs): when a large submission begins (vk_exec_par_ahead), the pools the
+// MKW_SHADOW_AHEAD (default 0; 1; "ab"; with the early syncs): when a large submission begins (vk_exec_par_ahead), the pools the
 // last large one resolved go to the early thread at once instead of each at its first use, ~0.5 ms later, when the
 // chunks are recorded: the first part waited 0.48 ms for the sync of what the early thread had not reached yet, of pools
 // of later parts too (24 karts, Ryzen 7 5700X3D). They are only expected (stouched 2) until the recording resolves them:
 // a part's sync (vk_mem_shadow_part) leaves those to the early thread, and the submission's last sync takes every one, so
 // none stays for the next. The bytes are the same by the comment above: the game wrote them before it submitted.
+// Off: in-race A/B -0.33 ms a frame +-0.48 (15 pairs of 3 s, 30/12/2026), no gain proven, and one frame of 178 ms with it
+// on, at a burst of texture uploads that costs 30-57 ms in every run without it; not explained.
 static uint64_t ahead_fence;                      // atomic: the large submission being recorded
 static PoolRec **snext;                           // touch_lock: the pools it resolved, in the order of their first use
 static int nsnext, csnext;
@@ -142,7 +144,7 @@ static void ahead_note(PoolRec *r, uint64_t f) {
 
 void vk_mem_shadow_ahead(uint64_t fence) {
     static int on = -1;
-    if (on < 0) on = rt_knob("SHADOW_AHEAD", "1");
+    if (on < 0) on = rt_knob("SHADOW_AHEAD", "0");
     if (!__atomic_load_n(&shadow_live, __ATOMIC_ACQUIRE) || early_mode <= 0 || !RT_KNOB_ON(early_mode)) return;
     plat_mutex_lock(&touch_lock);
     __atomic_store_n(&ahead_fence, fence, __ATOMIC_RELEASE);
