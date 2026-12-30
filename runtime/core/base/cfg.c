@@ -656,9 +656,13 @@ static const CfgRow rows[] = {
     K("REPLAY_PAR_DRAWS_B"),
     K("REPLAY_PAR_DRAW_TIMES"),
     K("REPLAY_PAR_FIRST"),
+    K("REPLAY_PAR_FRONT"),   // vk_exec_par.c chunk_size: smaller chunks at a submission's start
+    K("REPLAY_PAR_FRONT_DRAWS"),
+    K("REPLAY_PAR_FRONT_SPAN"),
     K("REPLAY_PAR_HEAD"),
     K("REPLAY_PAR_INPASS"),
     K("REPLAY_PAR_INPASS_ONE"),
+    K("REPLAY_PAR_LAYERS"),   // vk_exec_par.c: chunks begin between the layers of a depth image
     K("REPLAY_PAR_OPLOG"),
     K("REPLAY_PAR_ORDER"),
     K("REPLAY_PAR_PIPE"),
@@ -843,6 +847,7 @@ static const CfgRow rows[] = {
     K("VSYNC_LOCK"),
     K("VS_OUTS"),
     K("WAIT_NS"),
+    K("WALK_AHEAD"),   // vk_exec_par.c: the walk on a thread of its own, begun with the submission
     K("WB_CENSUS"),
     K("WB_ORDER"),
     K("WB_PAR"),

@@ -31,6 +31,7 @@ typedef struct { const op_hdr *h; } Pos;
 typedef struct { uint64_t h[32]; int n; } p_bind_handles;
 typedef struct { int type; } p_report_counter, p_reset_counter;
 typedef struct { uint64_t tex[1][128]; } VkExec;
+typedef struct { int pending; } VkExecLayers;
 typedef struct { Pos pos; int op0, upd0, cond0, dimg0; double pred0; VkExec *ex; } Chunk;
 static VkExec at_head, chunk_ex;
 static op_hdr ops[128];
@@ -42,6 +43,8 @@ static struct {
     int upd_sz, *upd, *cond, shc;
     uint64_t fence, n_head, head_ndraws, head_ns, t_walk, prescan_ns, n_serial[WHYS];
     double cost_run;
+    VkExecLayers lay;
+    int lay_done;
 } P = {.ch = {{.ex = &chunk_ex}}, .precheck = 1};
 static struct { int all, nupd, ncond, nqueue; } EW;
 static uint32_t noted[256];
