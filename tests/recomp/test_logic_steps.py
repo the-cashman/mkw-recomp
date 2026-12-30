@@ -21,6 +21,7 @@
 - of 1.9.0's rows, an `== 1` read after its counter's add goes with a plain tick, and what a hand line completes is
   there with it;
 - a 1/60 multiplied by the image's steps stays as it is: the water flows and the grass drifts as far at any rate;
+- the water's waves, a compute pass per image, run as far in a second at every rate;
 - a site whose replacement breaks the generator's flag rule (one flag word, the original's kind) is left out.
 
 Usage: uv run pytest tests/recomp/test_logic_steps.py
@@ -518,7 +519,9 @@ def test_the_first_step_of_a_state_runs_on_one_image(site: str, hz: int) -> None
 
 @functools.lru_cache(maxsize=None)
 def slot(off: int, hz: int) -> float:
-    """A slot's value at a logic rate, as logic_slots_fill (runtime/core/boot/patches.c) writes it."""
+    """A slot's value at a logic rate, as logic_slots_fill (runtime/core/boot/patches.c) writes it; 8 is LogicData.step2."""
+    if off == 8:
+        return 2 / hz
     text = (ROOT / "recomp" / "patches-mkw-190.txt").read_text(encoding="utf-8")
     found = re.search(rf"^slot {off:x} (\w+) ([0-9a-f]{{8}})", text, re.M)
     assert found, hex(off)
@@ -541,8 +544,12 @@ def frun(site: str, regs: dict[int, float], hz: int, out: int = 2) -> float:
                 s[d] = stack[w >> 10 & 0xFFF]
         elif w >> 22 == 0x2F5 and n == 16:
             s[d] = slot((w >> 10 & 0xFFF) * 4, hz)
+        elif w >> 22 in (0x2F4, 0x2F5) and n == 8:  # the game's own load (its register comes in regs) or store
+            continue
         elif w & 0xFFFFFFE0 == 0x1E2E1000:  # fmov, #1.0
             s[d] = 1.0
+        elif w & 0xFFFE1FE0 == 0x1E261000:  # fmov, #16.0 to #31.0
+            s[d] = 16.0 + (w >> 13 & 15)
         elif w & 0xFFE0FC00 == 0x1E200800:
             s[d] = s[n] * s[m]
         elif w & 0xFFE0FC00 == 0x1E203800:
@@ -610,6 +617,28 @@ def test_a_spring_turns_the_body_as_far_at_every_rate(add: tuple, hz: int) -> No
     steering, whole = 0.002, 0.3
     turned = sum(frun(site, {moved: whole * r / 60, turn: steering}, hz, moved) * r for _ in range(hz))
     assert turned == pytest.approx(whole + 60 * steering)
+
+
+@pytest.mark.parametrize("hz", [60, 90, 120, 144, 240])
+def test_the_waves_of_the_water_run_as_far_at_every_rate(hz: int) -> None:
+    """Water's waves are a compute pass per image, here in one dimension with its own formulas. Its time scale and its
+    0.9 of the speed as they were, the ring of a kart's push went twice as far in a second at 120 Hz."""
+
+    def water(rate: int, scale: float, loss: float) -> list[float]:
+        height, speed = [0.0] * 81, [0.0] * 81
+        for i in range(rate):
+            push = 1.0 if i * 3 < rate else 0.0  # a third of a second
+            near = [height[k - 1] + height[(k + 1) % 81] - 2 * height[k] for k in range(81)]
+            for k in range(81):
+                add = 0.6 * scale * near[k] + (push * min(1.0, scale) if k == 40 else 0.0)
+                speed[k] = (speed[k] + add) * (1 - loss / 60)
+                height[k] = (height[k] + speed[k] * scale / 60) * (1 - 0.9 / 60 * scale)
+        return height
+
+    console = water(60, 1.0, 0.9)
+    assert water(hz, frun("43370c", {8: 1.0}, hz, 8), frun("4337b0", {}, hz, 31)) == pytest.approx(
+        console, abs=0.02 * max(map(abs, console))
+    )
 
 
 # (target - stick, the limit's step with the last change in its third register, the stick's add) with their registers:
