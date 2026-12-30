@@ -802,8 +802,7 @@ void vk_texture_storage_census_log(void);   // how many images were ever bound a
 uint64_t vk_texture_last_write(const tex_t *t);    // timeline value of the newest submission recorded to write it; 0: none
 size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint64_t row, uint64_t img);   // bytes ReadTexels spans; 0 for a bad region
 int vk_texture_small_dirty(void);                   // a small or pitch mirrored target holds GPU texels its storage lacks
-int vk_texture_small_cut(VkCommandBuffer cb, uint64_t fence);   // their texels copied out in cb, to storage with fence's
-                                                             // side effects (MKW_FENCE_CUT); the commands recorded
+int vk_texture_wb_prerecord(VkCommandBuffer cb, uint64_t fence, int cut);   // MKW_TEX_WB_PRE: their copies, at a submission's end or cut
 uint64_t vk_texture_small_fence(uint64_t fence);   // the newest work up to fence such a target waits for, 0 none
 void vk_texture_write_back_small(uint64_t fence);   // writes those rendered by work up to fence back to storage
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written);   // vk_dump

@@ -564,7 +564,7 @@ void vk_exec_fence_cut(VkExec *ex) {
     if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
     vk_exec_pass_end(ex);
     vk_exec_barrier(ex);
-    ex->recorded += vk_texture_small_cut(ex->cb, ex->fence);
+    ex->recorded += vk_texture_wb_prerecord(ex->cb, ex->fence, 1);   // MKW_TEX_WB_PRE: the game reads those at its fence
     ex->recorded += vk_mem_mirror_end(ex->cb, ex->fence);
     vk_exec_written_cut(ex);
     ex->cb = vk_sync_cut();
@@ -1075,6 +1075,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     if (ex->recorded) vk_exec_barrier(ex);   // later submissions see this one's writes
     if (pt_on > 0 && n) vk_pt_label("write-back"), vk_pt_mark(ex->cb, 0), ex->recorded++;
     if (sd_t0) sd_e = kern_now_ns();
+    if (n) ex->recorded += vk_texture_wb_prerecord(ex->cb, fence, 0);   // what the CPU reads of its renders at the fence
     if (n) ex->recorded += vk_mem_mirror_end(ex->cb, fence), vk_usnap_end(fence);   // VRAM mirror bytes the GPU wrote go back to guest memory
     if (pt_on > 0 && n) vk_pt_submit_end(ex->cb, fence);
     if (sd_t0) sd_e = kern_now_ns() - sd_e;

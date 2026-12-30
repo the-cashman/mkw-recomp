@@ -327,7 +327,49 @@ static void crit_frame(RtThread *self, uint64_t frame) {
 // every 60 presents for threads made since. Called from perf_present. Off: measured worse without the game running
 // ahead (w60gp 05/12/2026, GTX 1050 Ti on a 6-core i5-8400, 60 fps fixed, in-run A/B): frame +1.87 ±0.18 ms, all of it
 // the replay (+2.05 ±0.12), whose thread the raised guest threads now preempt; GPU unchanged.
+// MKW_THREAD_NAMES=1 (diagnosis, default 0): the guest threads' host threads named after the game's own name for them
+// ("g:" and what fits of 15 characters), for perf and top, with a log line of each thread's handle, host tid, priority,
+// core mask and entry. The name is the string nn::os::ThreadType (CreateThread's argument) points to: any pointer in it
+// to a printable string, read without faulting (plat_mem_peek). Every 300 presents, for the threads made since.
+static void name_threads(void) {
+    typedef struct { uint32_t h, tid; int prio; uint64_t mask, entry, arg; } Row;
+    static Row rows[256];
+    static uint32_t named;   // handles are reused, but a race's threads are all made before it
+    int n = 0;
+    lock();
+    for (RtThread *t = g_all; t && n < 256; t = t->all)
+        if (t->tid && t->id > named) rows[n++] = (Row){t->handle, t->tid, t->prio, t->mask, t->entry, t->arg};
+    named = (uint32_t)g_next_id - 1;
+    unlock();
+    for (int i = 0; i < n; i++) {
+        Row *r = &rows[i];
+        uint64_t w[0x200 / 8];
+        char name[33] = "";
+        if (!r->entry) snprintf(name, sizeof name, "main");
+        else if (r->arg && plat_mem_peek(w, r->arg, sizeof w))
+            for (int k = 0; k < 0x200 / 8 && !name[0]; k++) {
+                char s[32];
+                if (w[k] < 0x10000 || w[k] >> 47 || !plat_mem_peek(s, w[k], sizeof s)) continue;
+                int len = 0;
+                while (len < 31 && s[len] >= 0x20 && s[len] < 0x7f) len++;
+                if (len >= 4 && !s[len]) memcpy(name, s, (size_t)len + 1);
+            }
+        char path[64], d[128];
+        snprintf(path, sizeof path, "/proc/self/task/%u/comm", r->tid);
+        FILE *f = name[0] ? fopen(path, "w") : NULL;
+        if (f) {
+            fprintf(f, "g:%.13s", name);
+            fclose(f);
+        }
+        rt_log("thread: %#x tid %u p%d mask %#llx \"%s\" entry %s", r->h, r->tid, r->prio, (unsigned long long)r->mask,
+               name, r->entry ? ldr_describe(r->entry, d, sizeof d) : "main");
+    }
+}
+
 void kern_prio_frame(uint64_t frame) {
+    static int names = -1;
+    if (names < 0) names = rt_knob("THREAD_NAMES", "0");
+    if (names && frame % 300 == 299) name_threads();
     static int mode = -1, applied = -1;
     static uint32_t n_applied;
     if (mode < 0) {
