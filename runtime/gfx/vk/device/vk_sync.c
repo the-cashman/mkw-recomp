@@ -386,6 +386,7 @@ static void completion_main(void *arg) {
                 int ok = cut_wait_ns(part, at, 100000000ull);
                 plat_mutex_lock(&st_lock);
                 if (ok) {
+                    simtrace("cr", want, 0, 0);   // MKW_SIMTRACE: the GPU reached the cut of want
                     game_near(want);
                     vk_tl_reached(want - 1, want, 0);
                     cut_at = kern_now_ns();
@@ -393,6 +394,7 @@ static void completion_main(void *arg) {
                     run_due(&gqueue, want);
                     cut_running = 0;
                     game_reached(want);
+                    simtrace("cg", want, 0, 0);   // MKW_SIMTRACE: and the game goes on
                     plat_mutex_unlock(&st_lock);
                     mem_early_part_wake();
                     plat_mutex_lock(&st_lock);
