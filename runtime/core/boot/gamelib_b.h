@@ -13,4 +13,5 @@ int rt_linked_modules_b(int k, RtModule *out, int max);   // the modules of othe
 void rt_dispatch_others(int n, const RtModule (*mods)[MAX_MODULES_B]);
 void rt_dispatch_side(int k);
 void rt_gamelib_frame(void);                       // gamelib.c, every present: the build of this MKW_AB block
+void rt_gamelib_exit(void);                        // plat_exit: the counts of a library that writes a compiler profile
 int rt_gamelib_side(void);                         // that build's number (0: the library), -1 without others

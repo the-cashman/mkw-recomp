@@ -20,6 +20,20 @@ static const char *check(const RtGame *g) {
     return NULL;
 }
 
+// A library built to write a compiler profile (-fprofile-generate, with a mkwgame_profile_write of its own) has its own
+// counts apart from the runtime's; plat_exit leaves by _exit, which runs no library's destructor.
+static int (*profile_write[GAMELIB_MAX_B + 1])(void);
+static int nprofile;
+
+static void note_profile(void *lib) {
+    int (*w)(void) = (int (*)(void))plat_lib_sym(lib, "mkwgame_profile_write");
+    if (w && nprofile <= GAMELIB_MAX_B) profile_write[nprofile++] = w;
+}
+
+void rt_gamelib_exit(void) {
+    for (int i = 0; i < nprofile; i++) rt_log("gamelib: profile written: %d", profile_write[i]());
+}
+
 // The library in the selected game folder, its tables if they suit this runtime; why not in *why.
 static const RtGame *load_library_at(const char *path, const char **why) {
     *why = "the game files are not set up";
@@ -36,6 +50,7 @@ static const RtGame *load_library_at(const char *path, const char **why) {
     if (imports) *imports() = (RtImports)RT_IMPORTS_INIT;
 #endif
     if (*why) return NULL;
+    note_profile(lib);
     // Read ahead, or each page of the 270 MB library comes from the disk the first time it is run, behind what a load
     // reads: with nothing cached, game threads stood still for 100-500 ms at a time, five times a run. GTX 1050 Ti PC,
     // SATA SSD, alternated: worst frame of the race load 702, 819 and 362 ms without it, 205 and 231 with it (25/12/2026).
