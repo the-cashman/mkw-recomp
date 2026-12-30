@@ -1792,6 +1792,11 @@ static void barrier_all(VkCommandBuffer cb) {
     vkCmdPipelineBarrier2(cb, &di);
 }
 
+// MKW_PASS_TIMING=list: a mark inside the block, what follows it named
+static void block_mark(VkCommandBuffer cb, const char *what) {
+    if (vk_pt_enabled() && vk_pt_listing()) vk_pt_label("%s", what), vk_pt_mark(cb, 0);
+}
+
 static int hdr_scene(void) {
     // past the tonemap the scene goes above 1 only when the game draws HDR (an HDR10 window)
     const char *e = cfg_get("MKW_TEMPORAL_HDR");
@@ -1918,6 +1923,7 @@ static int run_upscaler(VkExec *ex, const Img *color, const Img *out, unsigned v
              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di4},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1,
              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di5}};
+        block_mark(cb, "upscaler: motion vectors");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, R.mv);
         R.push(cb, VK_PIPELINE_BIND_POINT_COMPUTE, R.layout, 0, 6, wr);
         vkCmdPushConstants(cb, R.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
@@ -1928,10 +1934,12 @@ static int run_upscaler(VkExec *ex, const Img *color, const Img *out, unsigned v
     if (!view && T.kart && (color->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && own_image(&R.prevc[eye], w, h, color->format)) {
         VkImageCopy ic = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
                           {w, h, 1}};
+        block_mark(cb, "upscaler: colour kept");
         vkCmdCopyImage(cb, color->image, VK_IMAGE_LAYOUT_GENERAL, R.prevc[eye].img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
         barrier_all(cb);
         R.prevc_frame[eye] = T.frame;
     }
+    block_mark(cb, "upscaler: itself");
     int hdr = hdr_scene();
     uint64_t now = plat_now_ns();
     float frame_ms = T.last.eval_ns && now > T.last.eval_ns ? (float)((now - T.last.eval_ns) / 1e6) : 16.7f;
@@ -1997,7 +2005,13 @@ static int run_upscaler(VkExec *ex, const Img *color, const Img *out, unsigned v
                  rm = {MV->img, VK_FORMAT_R16G16_SFLOAT, w, h}, ro = {R.outimg.img, of, uw, uh};
         vk_tmp_ffx_view = view | (eye ? VK_TMP_RIGHT : 0);
         if (T.engine == VK_TMP_FSR4) {
-            ok = vk_tmp_fsr4_upscale(cb, &rc, &rz, &rm, &ro, jx, jy, T.last.reset, frame_ms, znear, zfar, fov, hdr, T.sharp);
+            // MKW_TEMPORAL_CEIL=1|ab (a measurement, the picture is an old one on purpose): all of the block but FSR 4's own
+            // dispatches, for what the frame would gain if nothing waited for them. The block stays, or the submission would
+            // be recorded in order for want of an upscaler (MKW_TEMPORAL_PAR), +2.6 ms of replay a frame.
+            static int ceil_mode = -1;
+            if (ceil_mode < 0) ceil_mode = rt_knob("TEMPORAL_CEIL", "0");
+            ok = (ceil_mode && RT_KNOB_ON(ceil_mode)) ||
+                 vk_tmp_fsr4_upscale(cb, &rc, &rz, &rm, &ro, jx, jy, T.last.reset, frame_ms, znear, zfar, fov, hdr, T.sharp);
             if (!ok) fsr4_failed();
         } else {
             ok = vk_tmp_ffx_upscale(cb, &rc, &rz, &rm, &ro, jx, jy, T.last.reset, frame_ms, znear, zfar, fov, hdr, T.sharp);
@@ -2045,6 +2059,7 @@ static int run_upscaler(VkExec *ex, const Img *color, const Img *out, unsigned v
             // no big target: the upscaler's picture is scaled down into the game's
             bl.dstOffsets[1] = (VkOffset3D){(int32_t)out->w, (int32_t)out->h, 1};
         }
+        block_mark(cb, "upscaler: blit");
         vkCmdBlitImage(cb, pic, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
                        VK_FILTER_LINEAR);
         // the same picture before the HUD for frame generation (HL, above): the same blit into an image of our own
@@ -2059,6 +2074,7 @@ static int run_upscaler(VkExec *ex, const Img *color, const Img *out, unsigned v
                        (unsigned long long)T.frame, (void *)dst);
         }
         barrier_all(cb);
+        block_mark(cb, "upscaler: end");
         T.last.reset = 0;
         T.done = 1;
         T.evals++;

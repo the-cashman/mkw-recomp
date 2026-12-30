@@ -895,6 +895,8 @@ void vk_pt_submit_end(VkCommandBuffer cb, uint64_t fence);
 void vk_pt_frame(uint64_t frame);                    // at a present: the log line every 600
 void vk_pt_flush(uint64_t frame, uint64_t frames);   // the line now, over that many frames (end of a replay)
 int vk_pt_enabled(void);                             // vk_pt_on's answer without starting it
+int vk_pt_listing(void);                             // MKW_PASS_TIMING=list: marks carry labels
+void vk_pt_label(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // of the next mark
 int vk_pt_draw_mode(void);                           // MKW_PASS_TIMING=draw: marks per draw, summed by program pair
 void vk_pt_draw(VkCommandBuffer cb, const GfxShader *a, const GfxShader *b);   // before a draw or dispatch, any place
 // Runs fn(arg) on the completion thread once fence is done on the GPU (event writes, counter reports, sync state).

@@ -283,6 +283,23 @@ void vk_exec_barrier(VkExec *ex) {
     barrier_to(ex, NULL, NULL, 0, 0, VK_NULL_HANDLE, 0);
 }
 
+// MKW_PASS_TIMING=list: a pass's size, layers, targets (format, the image's low address bits, C: cleared, F: feedback
+// layout), and why it has a barrier (ph_why).
+static uint64_t pt_draws0;
+static void pt_label_pass(const VkExec *ex, uint32_t clears, uint32_t fbl, int dopt) {
+    char b[120];
+    int k = 0;
+    for (uint32_t i = 0; i < 9 && k < (int)sizeof b - 24; i++) {
+        const VkExecTarget *t = i < 8 ? &ex->color[i] : &ex->depth;
+        if ((i < 8 && i >= ex->pass_ncolor) || !t->image) continue;
+        k += snprintf(b + k, sizeof b - (size_t)k, " %s%d:%05x%s%s", i < 8 ? "c" : dopt ? "D" : "d", (int)t->format,
+                      (unsigned)((uintptr_t)t->image >> 4 & 0xfffff), clears >> i & 1 ? "C" : "", fbl >> i & 1 ? "F" : "");
+    }
+    b[k] = 0;
+    vk_pt_label("%ux%u l%u%s | %s", ex->pass_w, ex->pass_h, ex->pass_layers, b, ph_why());
+    pt_draws0 = vk_exec_frame.draws_seen;
+}
+
 void vk_exec_pass_begin(VkExec *ex) {
     if (ex->in_pass) return;
     resolve_rt(ex);
@@ -367,6 +384,7 @@ void vk_exec_pass_begin(VkExec *ex) {
     ri.pNext = vk_vrs_attach(ex, &rate, ri.pNext);
     int sec = vk_exec_sec_wanted();   // MKW_SEC_DRAWS (vk_exec_sec.c)
     if (sec) ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+    if (pt_on > 0 && vk_pt_listing()) pt_label_pass(ex, pm, fbl, dwant != VK_NULL_HANDLE);
     if (pt_on > 0) vk_pt_mark(ex->cb, (uint32_t)ex->pass_w << 16 | (ex->pass_h & 0xffff));
     ex->pass_crumb = vk_crumb_begin(ex->cb, VK_CRUMB_PASS, ex->pass_w, ex->pass_h, ex->pass_layers, ex->pass_ncolor,
                                     ex->pass_color, ex->pass_depth ? ex->pass_depth : ex->pass_stencil);
@@ -391,6 +409,7 @@ void vk_exec_pass_end(VkExec *ex) {
     vkCmdEndRendering(ex->cb);
     vk_crumb_end(ex->cb, VK_CRUMB_PASS, ex->pass_crumb);
     ex->pass_crumb = 0;
+    if (pt_on > 0 && vk_pt_listing()) vk_pt_label("%u draws", (unsigned)(vk_exec_frame.draws_seen - pt_draws0));
     if (pt_on > 0) vk_pt_mark(ex->cb, 0);
     ex->recorded++;
     ex->in_pass = 0;
@@ -738,6 +757,10 @@ int vk_exec_op(VkExec *ex, const op_hdr *h) {
     const void *a = nvn_op_payload(h);
     x_pos++;
     int ptm = pt_on > 0 && vk_pt_op(h->op) && !ex->in_pass;   // MKW_PASS_TIMING: the op's GPU time, outside passes
+    if (ptm && vk_pt_listing()) {
+        if (h->op == OP_BARRIER) vk_pt_label("bits %#x", (unsigned)((const p_barrier *)a)->bits);
+        else vk_pt_label("size %u", (unsigned)h->size);
+    }
     if (ptm) vk_pt_mark(ex->cb, 1u << 30 | h->op);
     int drew = 0;
     if (vk_st_planned()) {   // 3D: what the left eye's walk did may serve both
@@ -998,9 +1021,10 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     vk_st_end(ex);   // 3D: the right eye's picture
     x_cur = x_here_ex = NULL;
     if (ex->recorded) vk_exec_barrier(ex);   // later submissions see this one's writes
-    if (pt_on > 0 && n) vk_pt_submit_end(ex->cb, fence), ex->recorded++;
+    if (pt_on > 0 && n) vk_pt_label("write-back"), vk_pt_mark(ex->cb, 0), ex->recorded++;
     if (sd_t0) sd_e = kern_now_ns();
     if (n) ex->recorded += vk_mem_mirror_end(ex->cb, fence), vk_usnap_end(fence);   // VRAM mirror bytes the GPU wrote go back to guest memory
+    if (pt_on > 0 && n) vk_pt_submit_end(ex->cb, fence);
     if (sd_t0) sd_e = kern_now_ns() - sd_e;
     if (n && rec_diff_on > 0) rec_diff_end();
     vk_mem_count_flush();   // MKW_COUNT_LOCAL: what this thread counted of the submission

@@ -353,7 +353,13 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     int pt = vk_pt_enabled();
     if (vk_spec_census_on()) spec_census(ex, cs, NVN_STAGE_CS);
     if (pt && vk_pt_draw_mode()) vk_pt_draw(ex->cb, cs, NULL);
-    else if (pt) vk_pt_mark(ex->cb, 1u << 31 | (uint32_t)(ex->prog->serial & 0x7fffffff));
+    else if (pt) {
+        if (vk_pt_listing()) {
+            const uint8_t *k = gfx_shader_key(cs);
+            vk_pt_label("%02x%02x%02x%02x %dx%dx%d", k[0], k[1], k[2], k[3], d->x, d->y, d->z);
+        }
+        vk_pt_mark(ex->cb, 1u << 31 | (uint32_t)(ex->prog->serial & 0x7fffffff));
+    }
     dispatch_first_store(ex, cs, d);
     vk_cs_hash(ex, d->caller, 0, 0);   // MKW_CS_HASH (diag/vk_cs_hash.c)
     uint32_t crumb = vk_crumb_begin(ex->cb, VK_CRUMB_DISPATCH, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z, 0, NULL, 0);
