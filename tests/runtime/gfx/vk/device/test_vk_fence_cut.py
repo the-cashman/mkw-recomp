@@ -66,7 +66,9 @@ int main(int argc, char **argv) {
 def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
     cuts = {
         "due.inc": srccut.function(SOURCE, "static int due(") + "\n" + srccut.function(SOURCE, "static void run_due("),
-        "reached.inc": srccut.function(SOURCE, "static void game_reached("),
+        "reached.inc": srccut.function(SOURCE, "static uint64_t with_empty(uint64_t v) {")
+        + "\n"
+        + srccut.function(SOURCE, "static void game_reached("),
     }
     return srccut.build(tmp_path_factory.mktemp("fence_cut"), HARNESS, cuts, flags=("-std=gnu11", "-Wall", "-Werror"))
 

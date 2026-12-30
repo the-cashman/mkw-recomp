@@ -517,6 +517,7 @@ static const CfgRow rows[] = {
     K("GPU_HANG_MS"),
     K("GPU_MEM_LIMIT"),
     K("GPU_NAME"),
+    K("GPU_POLL"),
     K("GPU_SIM"),
     K("GUEST_PRIO"),
     K("HALF_RATE_SHADING"),   // =1: Steam's Half Rate Shading on a Steam Deck (cfg_driver_env)
@@ -857,6 +858,7 @@ static const CfgRow rows[] = {
     K("VSYNC_LOCK"),
     K("VS_OUTS"),
     K("WAIT_NS"),
+    K("WAKE_AHEAD"),
     K("WALK_AHEAD"),   // vk_exec_par.c: the walk on a thread of its own, begun with the submission
     K("WB_BATCH"),
     K("WB_CENSUS"),
