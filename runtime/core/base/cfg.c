@@ -867,7 +867,6 @@ static const CfgRow rows[] = {
     K("VS_OUTS"),
     K("WAIT_NS"),
     K("WALK_AHEAD"),   // vk_exec_par.c: the walk on a thread of its own, begun with the submission
-    K("WALK_TEX"),     // vk_exec_par.c: that thread brings targets that have an image up to date itself
     K("WB_BATCH"),
     K("WB_CENSUS"),
     K("WB_ORDER"),

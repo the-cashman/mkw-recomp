@@ -718,7 +718,6 @@ void vk_crumbs_report(void);     // at a device loss (vk_exec_recent_log), once
 void vk_crumbs_report_hang(void);   // the same marks while the GPU makes no progress and no loss is reported (vk_sync.c)
 VkFormat vk_texture_view_format(const VkTexImage *img, VkFormat want);   // a target view's format the image allows
 int vk_texture_get_ready(const tex_t *t, const VkTexImage **out);   // that without making anything; 0: it takes vk_texture_get
-int vk_texture_get_existing(const tex_t *t, const VkTexImage **out);   // vk_texture_get on any thread; 0: t has no image yet
 const VkTexImage *vk_texture_get(const tex_t *t);   // created and made current; NULL for BUFFER or unmapped formats
 // A texture slot; a slot whose texture was finalized follows the live texture at the same storage (hle_nvn.c).
 const VkTexImage *vk_texture_by_id(int id, view_t *view, int *has_view);

@@ -198,8 +198,6 @@ static struct {
     // MKW_WALK_AHEAD (walker): the knob and this submission's; under lock: the prescan's result (1, -1 serial), the chunks
     // complete before the gate opened, the gate, the plan over and its result, a texture the walk asks the replay for
     int wa, wa_now, wa_scan, planned, gate, wa_done, wa_r;
-    int walk_tex;                     // MKW_WALK_TEX (default 1; "ab"): the walker refreshes targets that exist itself
-    uint64_t n_wtex, n_want;          // walker: those, and the ones it asked the replay thread for, since the perf line
     const tex_t *want;
     const VkTexImage *want_img;
     PlatCond served;
@@ -804,8 +802,6 @@ static const VkTexImage *walk_texture(const tex_t *t) {
     const VkTexImage *img;
     if (!P.wa_now) return vk_texture_get(t);
     if (!t || vk_texture_get_ready(t, &img)) return t ? img : NULL;
-    if (RT_KNOB_ON(P.walk_tex) && vk_texture_get_existing(t, &img)) return P.n_wtex++, img;
-    P.n_want++;
     plat_mutex_lock(&P.lock);
     P.want = t;
     plat_cond_broadcast(&P.finished);
@@ -1478,7 +1474,6 @@ static void setup(void) {
     e = cfg_get("MKW_REPLAY_PAR_FRONT_DRAWS");
     P.front_draws = e && atoi(e) > 0 ? atoi(e) : FRONT_DRAWS;
     P.wa = rt_knob("WALK_AHEAD", "1");
-    P.walk_tex = rt_knob("WALK_TEX", "1");
     // draws of the serial head (with PIPE and threads); 0: none; "ab[:N]": N in the A blocks, none in the B blocks
     e = cfg_get("MKW_REPLAY_PAR_HEAD");
     P.head_ab = e && !strncmp(e, "ab", 2);
@@ -1913,13 +1908,11 @@ void vk_exec_par_log(void) {
         }
         if (o) rt_log("perf: replay chunks by index (ms recording @ ms ready after the job began / ops / draws):%s; "
                       "draws past a due in-pass cut held by a layered depth clear %llu", b, (unsigned long long)P.n_dchold);
-        rt_log("perf: walk breakdown per frame: prescan %.3f ms, precheck %.3f ms, plan %.3f ms (chunk_add %.3f, set_rt %.3f, usnap_join %.3f); targets "
-               "refreshed by the walk %.1f, asked of the replay thread %.1f (MKW_WALK_TEX)",
+        rt_log("perf: walk breakdown per frame: prescan %.3f ms, precheck %.3f ms, plan %.3f ms (chunk_add %.3f, set_rt %.3f, usnap_join %.3f)",
                (double)P.prescan_ns / 1e6 / (double)nf, (double)P.pre_ns / 1e6 / (double)nf,
                (double)P.plan_ns / 1e6 / (double)nf, (double)P.chunk_add_ns / 1e6 / (double)nf,
-               (double)P.set_rt_ns / 1e6 / (double)nf, (double)P.usnap_join_ns / 1e6 / (double)nf,
-               (double)P.n_wtex / (double)nf, (double)P.n_want / (double)nf);
-        P.n_dchold = P.n_wtex = P.n_want = 0;
+               (double)P.set_rt_ns / 1e6 / (double)nf, (double)P.usnap_join_ns / 1e6 / (double)nf);
+        P.n_dchold = 0;
     }
     if (P.mode && nf && (P.n_laycut || P.n_layagain))
         rt_log("perf: chunks begun between the layers of a depth image %.1f a submission, %llu recorded again as the one "
