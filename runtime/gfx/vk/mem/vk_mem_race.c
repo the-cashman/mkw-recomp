@@ -91,6 +91,16 @@ void race_wait(uint64_t fence) {
     r_waits++, r_wait_ns += kern_now_ns() - t0;
 }
 
+// race_lock held: the finished notes at the front of a bucket go.
+static void notes_drop(__typeof__(bucket[0]) *bk, uint64_t done) {
+    while (bk->head < bk->n && bk->v[bk->head].fence <= done) bk->head++;
+    if (bk->head == bk->n) bk->head = bk->n = 0;
+    else if (bk->head > 64 && bk->head * 2 > bk->n) {   // noted out of order (chunk threads): a done one may linger
+        memmove(bk->v, bk->v + bk->head, (size_t)(bk->n - bk->head) * sizeof *bk->v);
+        bk->n -= bk->head, bk->head = 0;
+    }
+}
+
 // Recording thread, at a resolve of shadow pool r.
 void race_note(const PoolRec *r, uint64_t lo, uint64_t hi) {
     if (tail_only && !vk_exec_tail) return;
@@ -101,6 +111,9 @@ void race_note(const PoolRec *r, uint64_t lo, uint64_t hi) {
     int *n = &nnotes, *c = &cnotes, first = 0;
     if (race_on != 3) {
         int b = bucket_of(r);
+        // A pool the CPU writes no more is never asked about (race_check), and its notes stayed for good: 3,000 to 20,800
+        // of them in 72 s of a race with MKW_FENCE_CUT (Rainbow Road, 24 karts, 30/12/2026).
+        if (bucket[b].n == bucket[b].c) notes_drop(&bucket[b], vk_sync_fence_done());
         v = &bucket[b].v, n = &bucket[b].n, c = &bucket[b].c, first = bucket[b].head;
     }
     for (int i = *n - 1; i >= first && i >= *n - 8; i--)
@@ -176,12 +189,7 @@ uint64_t race_check(const PoolRec *r, uint64_t a, uint64_t b, uint64_t sync, con
         return 0;
     }
     __typeof__(bucket[0]) *bk = &bucket[bucket_of(r)];
-    while (bk->head < bk->n && bk->v[bk->head].fence <= done) bk->head++;   // the finished ones go
-    if (bk->head == bk->n) bk->head = bk->n = 0;
-    else if (bk->head > 64 && bk->head * 2 > bk->n) {   // noted out of order (chunk threads): a done one may linger
-        memmove(bk->v, bk->v + bk->head, (size_t)(bk->n - bk->head) * sizeof *bk->v);
-        bk->n -= bk->head, bk->head = 0;
-    }
+    notes_drop(bk, done);
     for (int i = bk->head; i < bk->n; i++) {
         const RNote *n = &bk->v[i];
         if (n->r != r || n->fence <= done || n->fence >= sync || n->lo >= b || n->hi <= a) continue;
