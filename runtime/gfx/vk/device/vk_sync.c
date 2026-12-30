@@ -298,10 +298,13 @@ uint64_t vk_sync_cut_rest_ns(void) { return cut_running ? cut_rest_ns : 0; }
 
 static int due(const PendQ *q, uint64_t reached) { return q->n && q->q[q->head].fence <= reached; }
 
-// MKW_WB_JOIN (default 0; "ab"): a submission recorded in chunks has a list of written ranges for each thread that recorded it, and
+// MKW_WB_JOIN (default 1; 0; "ab"): a submission recorded in chunks has a list of written ranges for each thread that recorded it, and
 // their write-backs ran one list after the other, each until its slowest range was done: 4 to 5 jobs of ~0.23 ms a frame
 // of a 24-kart Grand Prix, with the game waiting (chain-u1, 30/12/2026). Now they are one job (vk_exec_cb.c). A list is only
 // ever run earlier than it stood, and not past an entry that writes the game's memory itself (a uniform update after the cut).
+// With MKW_MMERGE_MAP, both against neither, from the cut to the game going on: 1.09 -> 0.79 ms on Moo Moo Meadows, 1.16 -> 0.68
+// on Rainbow Road; the frame -0.23 ms +-0.18 and -0.13 +-0.10, its p95 8.70 -> 8.01 and 7.83 -> 7.38. This one's share of the
+// stretch: 0.14 and 0.28 ms, +-0.03 (A/B in blocks of 0.5 s, 66 s at 240 fps asked; chain-join2, chain-rain3, 30/12/2026).
 #define JOIN_MAX 32
 static int gather(PendQ *q, const Pending *first, void **arg) {   // st_lock held; q->head: the entry after first
     int n = 0;
@@ -315,7 +318,7 @@ static int gather(PendQ *q, const Pending *first, void **arg) {   // st_lock hel
 
 static void run_due(PendQ *q, uint64_t reached) {   // st_lock held, left for each callback; completion thread
     static int join = -1;
-    if (join < 0) join = rt_knob("WB_JOIN", "0");
+    if (join < 0) join = rt_knob("WB_JOIN", "1");
     while (due(q, reached)) {
         Pending p = q->q[q->head++];
         q->n--;

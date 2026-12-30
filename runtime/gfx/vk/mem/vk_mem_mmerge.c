@@ -112,16 +112,16 @@ static VkBufferCopy *regions;
 static int cregions;
 // since the last summary
 static uint64_t s_jobs, s_bytes, s_base_bytes, s_fallback, s_dispatches, s_notes, s_early_jobs, s_early_pages;
-// MKW_MMERGE_MAP (default 0; "ab"; "check": 1, and what the map leaves out is compared all the same, vk_mem_merge.c): which
+// MKW_MMERGE_MAP (default 1; 0; "ab"; "check": 1, and what the map leaves out is compared all the same, vk_mem_merge.c): which
 // 4 KiB pieces of its jobs a submission's merge changed, a uint each, filled in VRAM and copied to a slot of host memory.
 // After the fence the write-back of a shadowed range (vk_gpu_written) compared all of it with its base: 16 MB a frame of a
 // 24-kart Grand Prix, of which the GPU had changed 0.16 (0.58 ms of the game's wait). With the map it only looks at the
 // pages a changed piece touches. A page is left out only when the submission's jobs cover the whole range and nothing else
 // wrote the shadow there: a write straight into a pool's shadow marks the pool (vk_mem_gpu_wrote, PoolRec.direct), and a
 // job copied whole, one merged at an earlier part or a merge past MAP_UNITS has no map, so its range is compared as before.
-// Off: no gain with MKW_WB_BATCH (frame +0.04 ms +-0.38; A/B in blocks of 2 s, 60 s of a 24-kart Grand Prix at 240 fps
-// asked, 30/12/2026, chain-u1). "check" found no page left out wrongly in 6,000 frames, every range with its map
-// (chain-mapchk).
+// From the cut to the game going on it takes 0.16 ms off on Moo Moo Meadows and 0.21 on Rainbow Road (+-0.03); the frame's numbers,
+// with MKW_WB_JOIN: vk_sync.c. (Blocks of 2 s had shown no gain, +0.04 ms +-0.38: they cannot show one this small.) "check" found
+// no page left out wrongly in 6,000 frames, every range with its map (chain-mapchk).
 #define MAP_SLOTS 64
 #define MAP_UNITS 16384u
 typedef struct { const PoolRec *r; uint64_t lo, hi; uint32_t w0; } MapJob;   // bytes of the pool, its first word's number
@@ -324,7 +324,7 @@ void mmerge_init(VkCtx *c) {
     }
     const char *mv = cfg_get("MKW_MMERGE_MAP");
     mmerge_map_check = mv && !strcmp(mv, "check");
-    map_mode = mmerge_map_check ? 1 : rt_knob("MMERGE_MAP", "0");
+    map_mode = mmerge_map_check ? 1 : rt_knob("MMERGE_MAP", "1");
     if (!why && map_mode) {
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                  .size = (uint64_t)MAP_SLOTS * MAP_UNITS * sizeof(uint32_t),
