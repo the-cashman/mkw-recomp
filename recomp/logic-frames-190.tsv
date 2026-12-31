@@ -251,6 +251,8 @@ main+0x22ff144	tick	add	1	EXTRA: f+0x348 set to 10 (f_70022fef10.c:36) then subs
 main+0x2303524	lerp	load	0.0500000007	EXTRA: f+0x4e8 += (t-x)*0.05 per step (f_70023033b0.c:83), ldr [0x2d27230]; k only used here (from main+0x2303524)
 main+0x2303578	lerp	load	0.100000001	EXTRA: f+0x4ec += (0-x)*0.1 per step when not bVar1 (f_70023033b0.c:120), ldr [0x2d2760c] (from main+0x2303578)
 main+0x23035a0	tick	add	1	EXTRA: f+0x4f0 +1 per step = sine phase counter (sin(2pi/period*n), f_70023033b0.c:96); period from data. Fix +frames60
+main+0x2308ec4	tick	add	1	Pukupuku +0x1f4: age in the air, converted to seconds at 0x2308ecc and compared with the scheduled flight at 0x2308ef4. Age 1 fires pJump via w23, gated at 0x2308ec8.
+main+0x2308f1c	tick	add	1	Pukupuku +0x1f8: wait after landing until the next jump (0x2308f28). +0x1f0 selects the next of 20 entries and still increments by one.
 main+0x23092ec	lerp	fmov	0.5	fmov s6,#0.5 is k for 3 axes f+0x34/38/3c (f_7002309210.c:53-57), only use of s6 (hand-written, in disasm 0x2309320-0x230933c) (from main+0x23092ec)
 main+0x2309354	lerp	load	0.300000012	EXTRA: f+0x4c/0x50 += (t-x)*0.3 (f_7002309210.c:61), ldr [0x2d27688]; progress input count f+500/total also steps, set elsewhere (from main+0x2309354)
 main+0x230ac44	tick	add	1	f+0x158 +1 per step while f+0x154==1, f+0x150=n/30, ends at ==0x1e (f_700230abb0.c:66-69; fmov s1,#30 at 0x230ac40 must follow N)
@@ -723,6 +725,9 @@ main+0x89d584	tick	add	1	+0x198 set from parameter +0x144 at 0xa83e7c; -1 per ca
 main+0xa518b4	tick	add	1	+0x620 set from a parameter (main+0x1f77340) with flag +0x61c at 0x5b97e8-0x5b97f4 and 0xa54920; -1 per step, only below 1 can +0x61c/+0x648 be cleared (f_7000a51710.c:59-68). test: order
 main+0xa518c8	tick	add	1	+0x624 set from a parameter (main+0x1f773a0) with flag +0x61f at 0xa8e2bc-0xa8e2cc; -1 per step while the flag is 1, at 0 clears it (0xa518d4-0xa518d8). test: eq; repeats: no
 main+0xa920c8	tick	add	1	[+0x18]+0x23c hold, set to 5 by the object's other update main+0x48e120 (0x48fa1c-0x48fa20), which also counts it down (0x48e604); here -1 per step, and while >0 it forces +0x80 to 0 (0xa920cc-0xa920d8). test: order
+main+0x2ce850	clock	fmov	1.0	kart +0x18 times the dash seek and 4-frame water sound cooldown
+main+0x2ced10	clock	fmov	1.0	voice age +0x74 drives the 4-frame window and 30/90-second ramps
+main+0x2cf134	clock	fmov	1.0	engine blend +0x7c over frames 8 to 30, reset at 0x2cf4c0
 main+0x2b2ecc	clock	fmov	1.0	REPLAY: the recorder takes its step from the integer part, and a step it skips at the start of a block of 64 leaves the block's tables unset (images of 1.1 frames; the game stopped in main+0x27d9770); EXTRA: float +0x60 += 1.0 per step in state 2 (+0x74 == 2, f_70002b2ea0.c:22-24); its integer part is the time in frames given to 0x24003d0 beside 0x3c or 0x78 and to 0x2b3200; s1 has no other use (from main+0x2b2ed8)
 main+0x2b3034	clock	fmov	1.0	REPLAY: played back step by step, as main+0x2b2ecc; float +0x184 += 1.0 per step (f_70002b2ea0.c:132), held at the length from 0x27dfca0 minus 1 (0x2b3040-0x2b3060): a playback position in frames; s1 is loaded again at 0x2b3048 (from main+0x2b3038)
 main+0xc37ecc	tick	add	1	+0x740 set to a length read by main+0xa21100 (float +0x94 of the entry, 0xa210c0-0xa210c8, 0xa211c4); -1 per step in state 1 (slot 103, main+0x4d8c60); at 0 starts the next entry +0x548 (0xc37ee8-0xc37efc). test: eq; repeats: no
@@ -1058,3 +1063,7 @@ main+0x5bc148	tick0	add	1	item +0x1e8 on ground, 0 runs entry (0x5bc13c), >= 11 
 main+0x20eca44	tick	add	1	blue shell +0x814 steps with +0x810 set, clears it at >= a parameter (cmp 0x20eca54)
 main+0x20f3c94	tick	add	1	green shell +0x254 countdown of its first steps, two moves each
 main+0xa57754	tick	add	1	Kamek's magic list entry age (+0x120c), compared with a parameter
+main+0x3f4504	scale	load	-0.333333343	Probe fall at +0x2a8/2b8/2c8/2d8 is -1/3. The page from 0x3f44c4 gives -1/3 at 0x2d272e8, used at 0x3f4514..0x3f4614.
+main+0x3f450c	scale	load	0.333333343	Rise and snap for the same four probes.
+main+0x3f453c	scale	load	-0.0166666675	Probe fall at -1/60 paired with 0x3f4544. The page from 0x3f4510 gives the negative step at 0x2d2758c.
+main+0x3f4e94	scale	table	-0.0333333351,0.0333333351	RoomReverb weight +0x648 uses the sign of the difference to pick a step at 0x3f4eb8. The snap threshold at 0x3f4ec0 must match.
