@@ -451,7 +451,6 @@ void plat_thread_set_priority_tid(uint32_t tid, int prio) {
     SetThreadPriority(h, prio);
     CloseHandle(h);
 }
-int plat_thread_priority_get(void) { return GetThreadPriority(GetCurrentThread()); }
 int plat_thread_realtime(void) { return 0; }
 void plat_thread_realtime_end(void) {}
 

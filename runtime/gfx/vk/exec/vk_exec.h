@@ -244,6 +244,8 @@ uint64_t vk_rtstats_hits(int rule);    // targets that broke the rule so far, lo
 void vk_c0_fill(uint8_t bank[VK_C0_BYTES], int stage, const p_bind_buf ssbo[16], const p_bind_buf ubo[16],
                 const uint32_t dispatch[3], uint32_t base_instance, const uint8_t *cs_table, const uint64_t *tex,
                 const uint64_t *img);
+// Another draw's storage slots and base instance in a bank vk_c0_fill made for the same stage, not the compute one.
+void vk_c0_draw(uint8_t bank[VK_C0_BYTES], int stage, const p_bind_buf ssbo[16], uint32_t base_instance);
 
 // ---- MKW_REPLAY_PAR (vk_exec_par.c): one submission recorded as chunks on several threads
 #define VK_EXEC_CALL_DEPTH 8   // OP_CALL nesting
@@ -324,7 +326,6 @@ void vk_exec_par_log(void);
 // masks[t], applied by each thread at its next job; only the first `active` threads take chunks (0: all of them).
 // vk_exec_par_threads: how many chunk threads there are (0 before the first submission).
 void vk_exec_par_place(const uint64_t *masks, int n, int active);
-void vk_exec_par_priority(int prio);   // PLAT_PRIO_* of the chunk threads (vk_place.c, MKW_FRAME_PRIO), from their next job
 int vk_exec_par_threads(void);
 void vk_exec_draw_probe_log(void);   // MKW_DRAW_CACHE_PROBE (vk_exec_dcache.c)
 void vk_exec_draw_cache_log(void);   // MKW_DRAW_CACHE (vk_exec_dcache.c)
@@ -344,6 +345,7 @@ typedef struct { const void *op; int on; } VkCondPlanned;
 int vk_exec_cond_plan(VkCondPlan *cp, uint32_t op, const void *payload);
 void vk_exec_cond_use(const VkCondPlanned *d, int n);
 void vk_exec_xfer_again(int on);   // vk_exec_xfer.c: this thread records a chunk again (no events, no reports)
+void vk_exec_xfer_plan(const tex_t *t);   // the walk: a copy or clear of the submission writes t (NULL: a new one)
 // vk_exec_xfer.c: samples-passed counting is on (its queries must stay in replay order: no chunks).
 int vk_exec_oq_busy(void);
 int vk_exec_oq_state(void);   // occlusion counting (bit 0) and a query open (bit 1): whether a draw begins one (MKW_REUSE)

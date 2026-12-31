@@ -82,7 +82,7 @@ int main(void) {
     draw("after", 0x700000005, 1, 0);
     draw("type", 0x700000005, 2, 0);
     draw("separate", 0x700000005, 1, 1);
-    draw("back", 0x700000005, 1, 0);   // (a type or a separate image takes the same place)
+    draw("back", 0x700000005, 1, 0);   // the other type and separate image now have their own entries
     scene_now = 1;
     draw("scene", 0x700000005, 1, 0);
     scene_now = 0;
@@ -111,7 +111,7 @@ def test_the_memo(tmp_path: Path) -> None:
         "after: image 5 sampler 100 view 1005 layout 1 lookups 0",
         "type: image 5 sampler 100 view 2005 layout 1 lookups 1",
         "separate: image 5 sampler 100 view 1505 layout 1 lookups 1",
-        "back: image 5 sampler 100 view 1005 layout 1 lookups 1",
+        "back: image 5 sampler 100 view 1005 layout 1 lookups 0",
         "scene: image 5 sampler 101 view 1005 layout 1 lookups 1",
         "kept: image 5 sampler 100 view 1005 layout 1 lookups 0",
         "sampler: image 5 sampler 200 view 1005 layout 1 lookups 1",

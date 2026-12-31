@@ -15,6 +15,7 @@ Tests of [`recomp/`](../../recomp/), mirrored from the source tree ([tests/READM
 | `test_patches_mkw_190.py` | MKW 1.9.0 routes zstd calls without a dictionary to `host_multiframe` and keeps sound play counts independent of the logic clock. |
 | `test_patches_mods.py` | Code patches shipped by mods (recomp/patches.py load_mods): a mod.json's spans and sites merged into the table. |
 | `test_patches_order.py` | The patch sets of the last release keep their place in the three tables: a new set goes after them. |
+| `test_patches_spins.py` | The job dispatcher's spin wait in recomp/patches-mkw-180.txt and recomp/patches-mkw-190.txt, which name it by hand: |
 | `test_patches_submap.py` | The submap set (MKW_HIDE_FREE_MAP, #1033) in the three patch tables: free roam's second view is asked for as 0. |
 | `test_patches_waves.py` | The water's waves (the rings and wakes of the karts) run as far in a second at every frame rate. |
 | `test_regs.py` | recomp/regs.py, the function-local registers of the generated C (plan, Plan.resolve, Plan.decl), over model functions: |

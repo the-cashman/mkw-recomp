@@ -55,24 +55,10 @@ static int pending, busy;
 static PlatThread *present_thread;   // kept, not detached: vk_replay_place places it (MKW_SUBMIT_APART)
 PlatThread *vk_present_thread(void) { return present_thread; }
 
-// Sleeps on a high-resolution timer to 1 ms before at, then yields until at: the timer alone wakes up to ~0.5 ms late.
-static void wait_until(uint64_t at) {
-    uint64_t now = kern_now_ns();
-    if (at > now + 1500000) plat_wait_ns(at - now - 1000000);
-    while (kern_now_ns() < at) plat_yield();
-}
-
-// Waits until at like wait_until, watching the timeline: how long before at the GPU finished value (the frame's last
-// blit), to the 0.5 ms; -1 when it had not by then.
+// Waits until at: how long before it the GPU finished value (the frame's last blit), below 0 when it had not by then.
 static int64_t ready_slack(uint64_t at, uint64_t value) {
-    uint64_t ready = 0;
-    for (;;) {
-        uint64_t now = kern_now_ns();
-        if (!ready && vk_sync_fence_done() >= value) ready = now;
-        if (now >= at) break;
-        if (at - now > 1000000) plat_wait_ns(500000);
-        else plat_yield();
-    }
+    plat_sleep_until_ns(at);
+    uint64_t ready = vk_sync_done_at(value);
     return ready ? (int64_t)(at - ready) : -1;
 }
 
@@ -209,7 +195,7 @@ static void present_ready(uint64_t at, uint64_t value) {
     uint64_t done = kern_now_ns(), t = present_ready_at(at, done, last, last_at && at > last_at ? at - last_at : 0);
     if (t > done) {
         if (t > at) held++, held_ms += (t - (done > at ? done : at)) / 1e6;
-        wait_until(t);
+        plat_sleep_until_ns(t);
     }
     last = t > done ? t : done, last_at = at;
     n++;
@@ -229,6 +215,7 @@ static void flip_main(void *arg) {
         while (!fl_n) plat_cond_wait(&fl_cv, &fl_m);
         FlipJob f = fl_q[fl_head];
         plat_mutex_unlock(&fl_m);
+        vk_frame_thread();
         uint64_t t0 = kern_now_ns();
         // On the vblank clock (gfx_present.c, from the presents' display times), each flip is half a refresh before
         // the first vblank that can carry its requested-step target. One refresh per flip was twice too fast for
@@ -245,7 +232,7 @@ static void flip_main(void *arg) {
         frame_jit_slack(f.slot, ready_slack(at0 ? at0 : f.first, f.value));   // MKW_LOW_LATENCY (core/boot/frame_jit.c)
         for (int k = 1; k < f.nf; k++) {
             uint64_t at = flip_pace_picture(&pace, k - 1, at0, kern_now_ns());
-            wait_until(at);
+            plat_sleep_until_ns(at);
             uint64_t tm = kern_now_ns();
             uint64_t rfx = vk_rfx_oob_present_start(f.frame);
             uint64_t id = vk_present_flip();
@@ -260,7 +247,7 @@ static void flip_main(void *arg) {
             plat_mutex_unlock(&fl_m);
         }
         uint64_t target = f.ready ? f.first : flip_pace_picture(&pace, f.nf - 1, at0, kern_now_ns());
-        wait_until(target);
+        plat_sleep_until_ns(target);
         if (f.ready) present_ready(target, f.value);
         uint64_t t1 = kern_now_ns();
         vk_al_present(f.frame);   // AMD Anti-Lag 2: the present stage of the game's own picture (vk_antilag.c)
@@ -368,6 +355,7 @@ static void present_main(void *arg) {
         busy = 1;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
+        vk_frame_thread();
         if (flight_on) vk_thumbs_frame(j.frame);
         // MKW_MENU_FPS=30 while the game runs faster (e.g. 60 fps): skip blitting intermediate game frames so the
         // opaque native overlay paces at 30 fps while the game's timeline value and pacing stay intact.
@@ -468,7 +456,7 @@ static void present_main(void *arg) {
         }
         frame_jit_slack(j.at, ready_slack(nf ? first : j.at, f));   // MKW_LOW_LATENCY (core/boot/frame_jit.c)
         for (int k = 1; k < nf; k++) {
-            wait_until(first + (uint64_t)(k - 1) * step);
+            plat_sleep_until_ns(first + (uint64_t)(k - 1) * step);
             uint64_t rfx = vk_rfx_oob_present_start(j.frame);
             uint64_t id = vk_present_flip();
             vk_rfx_oob_present_end(rfx);
@@ -483,7 +471,7 @@ static void present_main(void *arg) {
             target = last_menu_ns ? last_menu_ns + period : t0;
         }
         if (!nf && !m_active) target = game_flip_time(target);
-        wait_until(target);
+        plat_sleep_until_ns(target);
         if (!nf && !m_active) present_ready(target, f);   // MKW_PRESENT_READY: immediate presents of finished frames, spaced
         uint64_t t1 = kern_now_ns();
         vk_al_present(j.frame);   // AMD Anti-Lag 2: the present stage of the game's own picture (vk_antilag.c)

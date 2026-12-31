@@ -240,6 +240,7 @@ void vk_queue_lock(void);
 void vk_queue_unlock(void);
 int vk_submit_again(VkResult r, int *ms);   // 1: refused for lack of memory, waited a little: submit again (vk_submit_retry.c)
 void vk_sync_parts_flush(void);   // queue lock held: the parts waiting for the submit thread to the queue (vk_sync.c)
+void vk_frame_thread(void);   // before each job of a thread a picture passes through: its priority (vk_place.c)
 void vk_place_helper(void);   // before each job of a thread the replay thread started to work beside it (vk_place.c)
 void vk_place_chunk(void);    // before each job of a thread that records chunks (vk_place.c)
 struct PlatThread *vk_sync_submit_thread(void);   // the thread "vk submit" once started, else NULL (vk_sync.c)
@@ -449,8 +450,9 @@ void vk_pool_diag_log(uint64_t frame);
 int vk_mem_vram(uint64_t *used, uint64_t *budget, int *exact);
 void vram_log_now(void);                                  // the "mem: vram" report now (vk_texture.c on image failures)
 // VRAM headroom (vk_headroom.c): the VMA callbacks that see new device memory, and the thread that allocates the next
-// block of each memory type in use ahead of the render thread.
+// block of each memory type that grows ahead of the render thread.
 const VmaDeviceMemoryCallbacks *vk_headroom_callbacks(void);
+#define VK_MEM_BLOCK (64ull << 20)   // VMA's shared blocks, on every card (vk_headroom.c); the texture pool has its own
 void vk_headroom_start(void);
 void vk_tex_pool_stats(uint64_t *block_bytes, uint64_t *alloc_bytes);   // the pool's blocks and allocations (vk_tex_image.c)
 VmaPool vk_tex_pool_handle(uint32_t *type);   // the texture pool (NULL until made) and its memory type
@@ -674,13 +676,20 @@ typedef struct {
     VkFormat twin;                 // its sRGB / UNORM twin, the only other format a view of it may have (listed)
     uint8_t drop;                  // NVN levels left out at the top (vk_tex_image.c tex_drop): image level = NVN level - drop;
                                    // copies, uploads and render targets of a dropped level are skipped
-    uint8_t sparse_drop;           // top levels of a sparse array without tiles (vk_sparse_drop): sampled views start below
+    uint8_t sparse_drop;           // top levels of a sparse array without tiles (vk_sparse_drop): sampled views start
+                                   // below, texture copies into them are skipped
     uint8_t fb_learned;            // a draw sampled it while it was a written attachment of the open pass: its passes
                                    // attach it in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (vk_exec.c vk_exec_pass_begin)
     uint8_t depth_sampled;         // a draw sampled it while its pass had it as depth in the optimal layout: its
                                    // passes attach it in GENERAL from then on (VkCtx.depth_layout)
     uint8_t water;                 // one of the game's water textures with MKW_ANISO on: sampled without it (vk_tex_water.c)
 } VkTexImage;
+// A copy that reads the source's storage (vk_exec_xfer.c copy_stored): whether level may be read from it (not a second
+// time with the same bytes: those copies share an image; again: a chunk recorded a second time reads what it read the
+// first), and a run of its block rows, rb bytes each from byte xb of the row
+int vk_texture_stored(const tex_t *t, uint32_t level, int again);
+int vk_texture_stored_rows(const tex_t *t, uint32_t level, uint32_t layer, uint32_t xb, uint32_t y, uint32_t rb,
+                           uint32_t rows, uint8_t *dst);
 // ASTC kept as RGBA8 copied into a BC7 image: decodes the source's blocks into dst (vk_texture.c); 0 when it cannot
 int vk_texture_astc_copy(const tex_t *src, uint32_t level, uint32_t layer, uint32_t layers, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h, const VkTexImage *dst, VkImageAspectFlags aspect, uint32_t dlevel,
@@ -869,6 +878,7 @@ VkCommandBuffer vk_sync_cut(void);         // vk_sync_split whose part ends what
 void vk_sync_cut_cancel(void);             // the submission being recorded: it does not, after all
 uint64_t vk_sync_cut_rest_ns(void);        // estimated host nanoseconds left at a cut callback, zero otherwise
 extern _Thread_local int vk_exec_tail;     // replay thread: recording what comes after the cut
+uint64_t vk_sync_done_at(uint64_t value);  // when it was seen done, 0 not yet (one long past: a later moment)
 uint64_t vk_sync_fence_queued(void);       // newest value with a part on the GPU queue
 uint64_t vk_mem_wb_need_take(uint64_t fence, int last);   // MKW_WB_ORDER: the earlier value whose write-back the part
                                                          // waits for; last: the merges of the submission's mirrors too
