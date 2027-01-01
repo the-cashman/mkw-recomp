@@ -86,6 +86,7 @@ static PlatMutex drop_lock;
 static Pend pend[4];
 static int npend, split_now;
 #define simtrace(...) ((void)0)
+static void plat_pause(void) {}
 #include "join.c"
 int main(int argc, char **argv) {   // the whole snapshot made or not, still being made or not, the writes waiting for it
     P2.ok = atoi(argv[1]), P2.state = atoi(argv[2]), npend = atoi(argv[3]), split_now = 1;

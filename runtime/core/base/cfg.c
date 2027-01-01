@@ -440,6 +440,7 @@ static const CfgRow rows[] = {
     K("FAST_CORES"),
     K("FEEDBACK"),
     K("FENCE_AHEAD"),
+    K("FENCE_CUT"),
     K("FENCE_EARLY"),
     K("FENCE_EARLY_GUARD"),
     K("FENCE_LATE"),
@@ -526,6 +527,7 @@ static const CfgRow rows[] = {
     K("HALF_RATE_SHADING"),   // =1: Steam's Half Rate Shading on a Steam Deck (cfg_driver_env)
     K("HDR_FAKE"),
     K("HDR_FORCE"),
+    K("HEADROOM_RACE"),   // vk_headroom.c: 1 to grow the full spare block during a race
     K("HELPERS_APART"),
     K("HL_TRACE"),
     K("HOSTFN_FAST"),
@@ -587,6 +589,7 @@ static const CfgRow rows[] = {
     K("MIRROR_MERGE_CENSUS"),
     K("MIRROR_MERGE_TIME"),
     K("MIRROR_REUP"),
+    K("MMERGE_MAP"),
     K("MMERGE_SORTED"),
     K("NGX_LOG"),
     K("ONE_PER_CORE"),
@@ -639,6 +642,7 @@ static const CfgRow rows[] = {
     K("QORDER_LOG"),
     K("QUEUE_HOLD_MS"),
     K("QUEUE_WAITS"),
+    K("RACE_GPU_ONLY"),   // vk_memory.c: a counter record the CPU writes is no read of the GPU's for the shadow copies
     K("RB_EXTRA_MIB"),
     K("RDOC"),
     K("RDOC_DIR"),
@@ -670,9 +674,13 @@ static const CfgRow rows[] = {
     K("REPLAY_PAR_DRAWS_B"),
     K("REPLAY_PAR_DRAW_TIMES"),
     K("REPLAY_PAR_FIRST"),
+    K("REPLAY_PAR_FRONT"),   // vk_exec_par.c chunk_size: smaller chunks at a submission's start
+    K("REPLAY_PAR_FRONT_DRAWS"),
+    K("REPLAY_PAR_FRONT_SPAN"),
     K("REPLAY_PAR_HEAD"),
     K("REPLAY_PAR_INPASS"),
     K("REPLAY_PAR_INPASS_ONE"),
+    K("REPLAY_PAR_LAYERS"),   // vk_exec_par.c: chunks begin between the layers of a depth image
     K("REPLAY_PAR_OPLOG"),
     K("REPLAY_PAR_ORDER"),
     K("REPLAY_PAR_PIPE"),
@@ -810,6 +818,7 @@ static const CfgRow rows[] = {
     K("TEX_UP_LOG_AT"),
     K("TEX_WB_BYTES"),
     K("TEX_WB_PRE"),
+    K("TOUCH_WAKE"),   // vk_mem_shadow.c: the early shadow thread is signalled once a sleep, with its lock free
     K("TRACE_3D"),
     K("TRACE_ADDR"),
     K("TRACE_BINDS"),
@@ -864,8 +873,10 @@ static const CfgRow rows[] = {
     K("VSYNC_LOCK"),
     K("VS_OUTS"),
     K("WAIT_NS"),
+    K("WALK_AHEAD"),   // vk_exec_par.c: the walk on a thread of its own, begun with the submission
     K("WB_BATCH"),
     K("WB_CENSUS"),
+    K("WB_JOIN"),   // vk_sync.c: a submission's write-backs as one parallel job
     K("WB_ORDER"),
     K("WB_PAR"),
     K("WHEEL_FEEL_LOG"),   // input/kart_feel.c: the road feel's raw values four times a second, for tuning

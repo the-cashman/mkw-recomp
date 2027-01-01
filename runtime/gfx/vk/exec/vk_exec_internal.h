@@ -20,6 +20,7 @@ void exec_warn_once(int key, const char *fmt, ...);   // vk_exec.c
 typedef struct {   // MKW_DEPTH_CLEAR_ALL (dc_layered); per recording thread (MKW_REPLAY_PAR)
     VkImage img;
     uint32_t pending;   // layers cleared ahead and untouched since; dropped (dc_drop) when something may write them
+    float depth;   // depth of the pending layers handed to the next chunk
     const char *dropped_by;   // what dropped pending last (the mid-sequence log)
     // Per image, the layers whose clear came (made or skipped) since its last clear of every layer. Unlike pending it
     // outlives submissions, copies and queue switches: a clear of a layer not in it while others are continues the
@@ -31,6 +32,7 @@ typedef struct {   // MKW_DEPTH_CLEAR_ALL (dc_layered); per recording thread (MK
     // flickered, 07/11/2026): those clear layer by layer. An image no earlier chunk bound is as in the serial replay.
     const VkImage *seen;
     int nseen;
+    int carried;   // pending came from the chunk before (vk_exec_chunk_layers): seq is this thread's own, left alone
 } ExecDC;
 extern _Thread_local ExecDC DC EXEC_SHARED;
 static inline void dc_drop(const char *why) {

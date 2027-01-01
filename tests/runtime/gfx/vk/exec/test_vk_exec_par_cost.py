@@ -41,6 +41,7 @@ static int rt_ab(void) { return ab; }
 typedef struct { int d0; uint64_t ns; double pred0; } Chunk;
 static struct {
     int cost, cost_now, cost_slot, threads, nch, plan_draws, head_at, chunk_draws, chunk_draws_b, chunk_limit, chunk_auto, inpass_mult, inpass_one, first_draws;
+    int front_now, front_span, front_draws;
     double cost_run, cost_cap;
     float cost_mean;
     uint64_t n_costsub, n_costcut, n_costidle, subs;
@@ -95,7 +96,12 @@ int main(int argc, char **argv) {
                 chunk_limits(), chunk_fit(d);
                 printf("%d%s", P.chunk_limit, d == 24000 ? "\n" : " ");
             }
-        P.chunk_auto = 1, P.chunk_draws = 384;
+        P.chunk_auto = 1, P.front_now = 1, P.front_span = 1000, P.front_draws = 96;
+        chunk_limits(), chunk_fit(3000);
+        printf("front %d ", chunk_size(0, P.chunk_limit));
+        chunk_limits(), chunk_fit(12000);
+        printf("%d\n", chunk_size(0, P.chunk_limit));
+        P.front_now = 0, P.chunk_draws = 384;
         chunk_limits(), chunk_fit(24000);
         printf("slow CPU %d\n", P.chunk_limit);
         P.first_draws = 65536;
@@ -203,6 +209,7 @@ def test_draw_and_cost_limits_take_the_same_side_of_the_block(tmp_path: Path) ->
         "160 0",
         "160 187 375 384",  # four players: 12,000 draws would fill the 64 chunks at 160 (#1499)
         "160 160 160 160",
+        "front 96 375",  # keep large submissions within the chunk budget
         "slow CPU 384",
         "grown 384",
     ]

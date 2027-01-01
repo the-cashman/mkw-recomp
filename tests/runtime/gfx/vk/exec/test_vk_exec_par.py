@@ -145,7 +145,7 @@ int main(void) {
 
 
 def test_the_walk_notes_the_texture_each_copy_writes(tmp_path: Path) -> None:
-    begin = srccut.between(SOURCE, "    P.plan_ops = 0, P.tail = 0;", "    if (!P.ew_now) vk_exec_early_begin")
+    begin = srccut.between(SOURCE, "    P.plan_ops = 0, P.tail = 0;", "    int early = !P.ew_now && !P.wa_now")
     walk = srccut.between(SOURCE, "        case OP_CLEAR_COLOR: case OP_COPY_B2T", "        // ---- Draws and")
     exe = srccut.build(tmp_path, WALK, {"begin.inc": begin, "walk.inc": walk}, flags=("-std=gnu11", "-Wall", "-Werror"))
     assert srccut.run(exe).stdout.splitlines() == ["-1", "1", "2", "3"]

@@ -10,6 +10,7 @@ cut from the real source over a scripted device (heaps, types, budgets) and VMA:
   frame of 46 and 49 ms beside them).
 - a top-up that lands in an existing block frees it at once; one that brings a new block keeps it as the type's
   anchor, freeing the previous one; dedicated memory is no headroom: freed, and the type is not checked again.
+- in a race the anchor's room goes to the others before a new block is made (a new one held up a frame by 10-34 ms).
 - a new block needs two blocks under 85 % of the budget; the anchor held stays until the use itself passes it (the
   spare block pushed its own heap past the limit, went, and was made again), or until no block has room beside it.
 
@@ -66,19 +67,21 @@ static void plat_or64(volatile int64_t *p, int64_t v) { *p |= v; }
 static void plat_event_set(PlatEvent *e) { (void)e; woken++; }
 static struct {
     int on, stop; volatile int32_t drop; PlatMutex lock; int started; PlatEvent ev; volatile uint32_t tid;
-    volatile int64_t types, made, other; VmaAllocation anchor[64];
+    volatile int64_t types, made, other; VmaAllocation anchor[64]; int race, race_makes;
 } H;
 static VmaBudget budget[VK_MAX_MEMORY_HEAPS];
 static VkPhysicalDeviceMemoryProperties vma_props;   // VMA's view: the heaps capped
 static int dedicated;            // VMA gives new memory as dedicated
 static int has_room_in_block;   // the next allocation lands in an existing block
 static int freed, allocs;
+static VkDeviceSize room_limit;
 struct Alloc { int id; VkDeviceSize size; };
 static void vmaGetMemoryProperties(VmaAllocator a, const VkPhysicalDeviceMemoryProperties **p) { (void)a; *p = &vma_props; }
 static void vmaGetHeapBudgets(VmaAllocator a, VmaBudget *b) { (void)a; memcpy(b, budget, sizeof budget); }
 static int vmaAllocateMemory(VmaAllocator v, const VkMemoryRequirements *r, const VmaAllocationCreateInfo *ai,
                              VmaAllocation *out, void *info) {
     (void)v, (void)info;
+    if (room_limit && r->size > room_limit && (ai->flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT)) return -2;
     if (!has_room_in_block && ai->flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT) return -2;
     *out = malloc(sizeof **out);
     (*out)->id = ++allocs, (*out)->size = r->size;
@@ -156,6 +159,25 @@ int main(void) {
     printf("half watched %#llx other %lld woken %d\n", (long long)H.types, (long long)H.other, woken);
     me = 7, made(c.vma, 3, 0, 64 * MIB, NULL);
     printf("own watched %#llx made %lld woken %d\n", (long long)H.types, (long long)H.made, woken);
+
+    dedicated = 0;
+    budget[0].usage = 1000 * MIB;
+    top_up(&c, 0);
+    int spare = H.anchor[0]->id, made_before = (int)H.made;
+    H.race = 1;
+    room_limit = 16 * MIB;   // room for half the reserve, not all of it
+    has_room_in_block = 1;
+    top_up(&c, 0);
+    room_limit = 0;
+    printf("race, room: anchor kept %d, blocks %d\n", H.anchor[0] && H.anchor[0]->id == spare, (int)H.made - made_before);
+    has_room_in_block = 0;
+    top_up(&c, 0);
+    printf("race, full: anchor %d, blocks %d\n", H.anchor[0] != NULL, (int)H.made - made_before);
+    top_up(&c, 0);
+    printf("race, full again: anchor %d, blocks %d\n", H.anchor[0] != NULL, (int)H.made - made_before);
+    H.race_makes = 1;
+    top_up(&c, 0);
+    printf("race as before: blocks %d\n", (int)H.made - made_before);
     return 0;
 }
 """
@@ -199,4 +221,14 @@ def test_capped_heap_and_dedicated_memory(out: list[str]) -> None:
 def test_a_type_is_looked_after_from_half_a_block(out: list[str]) -> None:
     assert out[17] == "small watched 0 other 0 woken 0"
     assert out[18] == "half watched 0x3 other 2 woken 2"  # 32 MiB of VRAM, 16 of a heap whose blocks are 32
-    assert out[19:] == ["own watched 0x3 made 1 woken 2"]  # the spare block itself
+    assert out[19:20] == ["own watched 0x3 made 1 woken 2"]  # the spare block itself
+
+
+def test_a_race_gets_the_spare_blocks_room_before_a_new_block(out: list[str]) -> None:
+    race = [line for line in out[20:] if not line.startswith("free")]
+    assert race == [
+        "race, room: anchor kept 1, blocks 0",
+        "race, full: anchor 0, blocks 0",  # the anchor's half goes to the others first
+        "race, full again: anchor 1, blocks 1",
+        "race as before: blocks 2",
+    ]

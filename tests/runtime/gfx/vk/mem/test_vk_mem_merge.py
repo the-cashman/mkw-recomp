@@ -42,6 +42,8 @@ typedef int PlatMutex;
 static void plat_mutex_lock(PlatMutex *m) { (void)m; }
 static void plat_mutex_unlock(PlatMutex *m) { (void)m; }
 #define MERGE_MAX (4ull << 20)
+#define MAP_WORDS ((int)(((MERGE_MAX >> 12) + 64) / 64 + 1))
+static int mmerge_map_check;   // MKW_MMERGE_MAP=check
 typedef struct { uint8_t *smap; uint64_t import_lo, import_hi; } PoolRec;
 typedef struct LazyBase { uint8_t *base; uint64_t addr, size, inbuf; } LazyBase;   // inbuf: class 2 pages put in base
 static int rt_knob(const char *name, const char *def) {
@@ -92,6 +94,7 @@ static uint32_t rnd(void) { rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17;
 
 // one write-back of size bytes at page offset off: impl 0 bytes, 1 runs, 2 merge_back; 1 when memory and counts match
 static int one(int impl, int cw, int lazy, uint64_t off, uint64_t size) {
+    if (impl > 2) lazy = 0;   // (its pages in alt() are changed ones to the reference, and not to the GPU)
     uint8_t *buf = malloc(size + 3 * 4096), *s = malloc(size), *base = malloc(size), *before = malloc(size);
     uint8_t *g = (uint8_t *)(((uintptr_t)buf + 4095) & ~(uintptr_t)4095) + off;
     uint64_t addr = (uintptr_t)g;
@@ -123,7 +126,16 @@ static int one(int impl, int cw, int lazy, uint64_t off, uint64_t size) {
     LazyBase lb = {base, addr, size, 0};
     MergeStat st = {0};
     uint64_t copied;
-    if (impl == 2) copied = merge_back(addr, size, s, base, lazy ? &lb : NULL), st.gpu = want_gpu;
+    // 3, 4: with the merge's map, a bit per page the GPU changed; 5: one that misses pages (none set), checked
+    uint64_t mask[MAP_WORDS];
+    memset(mask, 0, sizeof mask);
+    if (impl == 3 || impl == 4)
+        for (uint64_t i = 0; i < size; i++) {
+            uint64_t k = ((addr + i) >> 12) - (addr >> 12);
+            if (s[i] != base[i]) mask[k / 64] |= 1ull << (k % 64);
+        }
+    mmerge_map_check = impl >= 4;
+    if (impl >= 2) copied = merge_back(addr, size, s, base, lazy ? &lb : NULL, impl == 2 ? NULL : mask), st.gpu = want_gpu;
     else {
         if (impl) merge_back_runs(addr, size, s, base, lazy ? &lb : NULL, cw, &st);
         else merge_back_bytes(addr, size, s, base, lazy ? &lb : NULL, cw, &st);
@@ -175,7 +187,7 @@ static int batched(uint64_t off, uint64_t size, int every) {   // the GPU change
     MergeStat a, b;
     merge_back_runs((uintptr_t)g1, size, s, base, NULL, 1, &a);
     uint64_t b0 = batches, p0 = batch_pages, t0 = thaws;
-    int did = merge_back_batched((uintptr_t)g2, size, s, base, NULL, 1, &b);
+    int did = merge_back_batched((uintptr_t)g2, size, s, base, NULL, 1, NULL, &b);
     int ok = did && !memcmp(g1, g2, size) && a.lo == b.lo && a.hi == b.hi && a.gpu == b.gpu && a.copied == b.copied &&
              batches - b0 == (pages != 0) && batch_pages - p0 == pages && thaws == t0;
     if (!ok) printf("off %llu size %llu every %d: did %d pages %llu made writable %llu in %llu\n", (unsigned long long)off,
@@ -213,7 +225,7 @@ int main(int argc, char **argv) {
         static uint8_t s[16], base[16];
         MergeStat st;
         printf("%d of %d, over the limit %d, slices %d\n", ok, n,
-               merge_back_batched(0x10000, MERGE_MAX + 1, s, base, NULL, 0, &st), par_items > 0);
+               merge_back_batched(0x10000, MERGE_MAX + 1, s, base, NULL, 0, NULL, &st), par_items > 0);
     } else if (!strcmp(w, "in")) {   // merge_in over 8 bytes with two bases
         static uint8_t guest[8192] __attribute__((aligned(4096))), shadow[8192], b0[8], b1[8];
         PoolRec r = {shadow, (uintptr_t)guest, (uintptr_t)guest + 8192};
@@ -273,6 +285,13 @@ def test_merge_back_under_its_knobs(exe: Path, simd: str, cw: str) -> None:
 @pytest.mark.parametrize("lazy", ["0", "1"], ids=["base", "lazy"])
 def test_merge_back_by_batches(exe: Path, batch: str, cw: str, lazy: str) -> None:
     assert run(exe, "back", "2", cw, lazy, MKW_WB_BATCH=batch, MKW_SHADOW_CPU_WINS=cw) == ["144 of 144"]
+
+
+@pytest.mark.parametrize("impl", ["3", "4", "5"], ids=["map", "map-checked", "wrong-map-checked"])
+@pytest.mark.parametrize("cw", ["0", "1"], ids=["gpu-wins", "cpu-wins"])
+def test_only_the_mapped_pages_are_looked_at(exe: Path, impl: str, cw: str) -> None:
+    # MKW_MMERGE_MAP: the same memory from the pages the merge says it changed; =check finds what a map leaves out
+    assert run(exe, "back", impl, cw, "0", MKW_SHADOW_CPU_WINS=cw) == ["144 of 144"]
 
 
 def test_a_batch_lifts_the_changed_pages_protection_once(exe: Path) -> None:

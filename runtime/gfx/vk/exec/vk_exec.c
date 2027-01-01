@@ -555,6 +555,56 @@ static uint64_t n_parts, n_subs, n_in_pass;
 // Draws before the next split may go: a submission's first part has its own count (split_n -1: not read yet).
 static int split_need(void) { return part_first && split_n > 0 ? split_n_first : split_n; }
 
+// MKW_FENCE_CUT (default 0; "ab"): the game's fence of a frame's big submission ends before the temporal upscaler's work
+// in it. The game waits for that fence in every frame and only then builds the next one; the upscaler, the HUD and the
+// final pass after it (FSR 4 at 4K, RX 7900 XT: 3.1 of the submission's 6.3 ms of GPU) write nothing it reads. Here,
+// before the upscaler's first draw (vk_exec_par_tail): what the submission wrote so far goes back (the mirrors' copy,
+// the small targets' texels) in a part of its own, and the completion thread runs the game's side effects and ends its
+// waits when that part is done (vk_sync.c gdone). What is left goes by the submission's own value: the present, the image
+// acquire, every object's lifetime, and the copies into shadow storage over bytes it still reads (vk_mem_race.c).
+// After the cut the recording only expects uniform updates, whose bytes are in the command (op_update_ub), timestamp
+// reports and events, written at the cut; anything else the game may read (a storage buffer or a copy into its memory,
+// a samples-passed report, a small target) calls it off, and the fence ends with the whole submission, as without it.
+_Thread_local int vk_exec_tail;
+
+static void part_reset(VkExec *ex) {
+    part_start = ex->recorded, part_first = 0, split_draws = 0;
+    part_t0 = kern_now_ns();
+    ex->dirty = VK_EXEC_DIRTY_ALL;
+    vk_exec_draw_new_cb();
+}
+
+void vk_exec_fence_cut(VkExec *ex) {
+    static int on = -1;
+    if (on < 0) {
+        on = rt_knob("FENCE_CUT", "0");
+        const char *race = cfg_get("MKW_SHADOW_RACE");
+        if (on && race && *race && strcmp(race, "0")) {
+            rt_log("vk: MKW_SHADOW_RACE logs shadow overlaps without waiting for them, so fences stay whole (MKW_FENCE_CUT)");
+            on = 0;
+        }
+        // These modes can replay a binding from an earlier submission without resolving its full range.
+        const char *xf = cfg_get("MKW_BIND_XF");
+        if (on && (ru_on > 0 || (xf && !strcmp(xf, "use")))) {
+            rt_log("vk: bindings reused across submissions keep fences whole (MKW_REUSE, MKW_BIND_XF=use)");
+            on = 0;
+        }
+        if (on) rt_log("vk: the game's fences end before the temporal upscaler's work%s (MKW_FENCE_CUT)", on == 2 ? " in the B blocks" : "");
+    }
+    if (!RT_KNOB_ON(on) || !gfx_replay_async() || vk_exec_oq_busy() || vk_sim_on() || vk_dump_armed || vk_pt_enabled()) return;
+    if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
+    vk_exec_pass_end(ex);
+    vk_exec_barrier(ex);
+    int cut_ok = 1;
+    ex->recorded += vk_texture_wb_prerecord(ex->cb, ex->fence, &cut_ok);   // the game reads those at its fence
+    if (!cut_ok) return;   // some copies need the ordinary read at the full fence
+    ex->recorded += vk_mem_mirror_end(ex->cb, ex->fence);
+    vk_exec_written_cut(ex);
+    ex->cb = vk_sync_cut();
+    part_reset(ex), n_parts++;
+    vk_exec_tail = 1;
+}
+
 static void maybe_split(VkExec *ex) {
     if (split_n < 0) {
         split_n = cfg_int("MKW_SPLIT_DRAWS");
@@ -907,7 +957,7 @@ void vk_exec_chunk_begin(VkExec *ex, const VkImage *seen_depth, int nseen) {
     ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1;
     ex->pend_clr_mask = 0;
     ex->nfbl = 0, ex->fbl_mask = 0, ex->fb_dirty = 0, ex->fb_fs = NULL, ex->dopt_img = VK_NULL_HANDLE;
-    dc_drop("a chunk"), DC.seen = seen_depth, DC.nseen = nseen;
+    dc_drop("a chunk"), DC.seen = seen_depth, DC.nseen = nseen, DC.carried = 0;
     x_cur = ex;
     vk_st_eye = ex->eye;
     vk_exec_draw_thread();
@@ -915,9 +965,17 @@ void vk_exec_chunk_begin(VkExec *ex, const VkImage *seen_depth, int nseen) {
     vk_exec_sec_chunk(1);
 }
 
+void vk_exec_chunk_layers(const VkExecLayers *l) {
+    if (l->pending) DC.img = l->img, DC.pending = l->pending, DC.depth = l->depth, DC.carried = 1;
+}
+
+static _Thread_local VkExecLayers dc_left;   // what the chunk ended last left
+VkExecLayers vk_exec_chunk_layers_left(void) { return dc_left; }
+
 void vk_exec_chunk_end(VkExec *ex) {
     if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
     vk_exec_pass_end(ex);
+    dc_left = DC.pending ? (VkExecLayers){DC.img, DC.pending, DC.depth} : (VkExecLayers){0};
     vk_exec_sec_chunk(0);
     if (ex->recorded) vk_exec_barrier_whole(ex);
     views_release(ex);
@@ -925,7 +983,7 @@ void vk_exec_chunk_end(VkExec *ex) {
     ex->views = NULL, ex->cap_views = 0;
     x_cur = x_here_ex;   // the replay thread goes back to X (vk_exec_record), a chunk thread to none
     vk_st_eye = x_here_ex ? x_here_ex->eye : 0;
-    DC.seen = NULL, DC.nseen = 0, dc_drop("a chunk");
+    DC.seen = NULL, DC.nseen = 0, DC.carried = 0, dc_drop("a chunk");
 }
 
 // MKW_TRACE=perf: the submissions of one frame in 120, logged at its present: when each began recording after the
@@ -1007,6 +1065,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     split_draws = part_start = 0, part_first = 1;
     part_t0 = kern_now_ns();
     x_cur = x_here_ex = ex;
+    vk_exec_tail = 0;
     x_pos = 0;
     QS.n = 0, QS.cur = 0;   // queue states live within one submission (queue_switch)
     uint64_t b0 = op_timing > 0 ? plat_cycles() : 0;
@@ -1016,7 +1075,12 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     const uint64_t *game = handles;   // the game's recordings; with 3D the replay follows more (vk_stereo.c)
     int ngame = n;
     handles = vk_st_plan(ex, handles, &n);
-    if (n) vk_mem_mirror_begin(), simtrace("m0", fence, 0, 0), vk_usnap_begin(game, ngame, fence);
+    if (n) {
+        vk_mem_mirror_begin();
+        simtrace("m0", fence, 0, 0);
+        int ahead = !vk_sim_on() && vk_exec_par_ahead(ex, handles, n, (op_timing > 0 && !par_draw_times()) || vk_pt_enabled());
+        vk_usnap_begin(game, ngame, fence, ahead);
+    }
     if (n) simtrace("ub", fence, 0, 0);   // MKW_SIMTRACE: the mirror and uniform snapshot of the submit are made
     if (sd_t0) sd_b = kern_now_ns() - sd_b;
     if (op_timing > 0) op_tsc[OPX_BEGIN] += plat_cycles() - b0, op_cnt[OPX_BEGIN]++;
@@ -1037,8 +1101,9 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     x_cur = x_here_ex = NULL;
     if (ex->recorded) vk_exec_barrier_whole(ex);   // later submissions see this one's writes
     if (sd_t0) sd_e = kern_now_ns();
-    if (n) ex->recorded += vk_texture_wb_prerecord(ex->cb, fence, 0);   // what the CPU reads of its renders at the fence
+    if (n) ex->recorded += vk_texture_wb_prerecord(ex->cb, fence, NULL);   // what the CPU reads of its renders at the fence
     if (n) ex->recorded += vk_mem_mirror_end(ex->cb, fence), vk_usnap_end(fence);   // VRAM mirror bytes the GPU wrote go back to guest memory
+    vk_exec_tail = 0;
     if (sd_t0) sd_e = kern_now_ns() - sd_e;
     if (n && rec_diff_on > 0) rec_diff_end();
     vk_mem_count_flush();   // MKW_COUNT_LOCAL: what this thread counted of the submission

@@ -325,6 +325,20 @@ static _Thread_local ResolveHit rhit[RHIT_SLOTS];
 
 static ResolveHit *rhit_slot(uint64_t addr) { return &rhit[(addr >> 12 ^ addr >> 21) & (RHIT_SLOTS - 1)]; }
 
+// The same for the GPU's own pools, by 64 KiB (NVN_VPOOL_PAGE): a chunk of a physical pool, a run of a virtual pool's
+// pages in one chunk. The static meshes lie there, so every draw's index buffer took pool_lock and searched the index,
+// and waited while another thread made a pool's storage (lazy_back holds the lock exclusively). resolve_locked was 2.5 %
+// of the chunk threads' cycles (24 karts, Ryzen 7 5700X3D, 30/12/2026). A mapping, a chunk backed or a pool gone moves
+// pool_gen, as for the imports.
+#define DHIT_SLOTS 256
+static _Thread_local ResolveHit dhit[DHIT_SLOTS];
+
+static ResolveHit *dhit_slot(uint64_t addr) { return &dhit[(addr >> 16 ^ addr >> 24) & (DHIT_SLOTS - 1)]; }
+
+static inline int hit_holds(const ResolveHit *h, uint64_t g, uint64_t addr, uint64_t end) {
+    return end >= addr && h->gen == g && addr >= h->lo && end <= h->hi;
+}
+
 static int resolve_check_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -336,11 +350,38 @@ static int resolve_check_on(void) {
 
 static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out);
 
+// vk_mem_resolve for what the CPU alone does with the bytes: a counter report asks whether its record is backed and which
+// class of memory it lies in, and a completion callback writes it. The GPU neither reads nor writes it there, so it is
+// no read of the submission's for the shadow copies to wait for (race_note). MKW_RACE_GPU_ONLY (default 1; 0: noted, as
+// before; "ab"). With MKW_FENCE_CUT the frame's last report, after the cut, was such a note, and the next frame's copy of
+// its new timestamp waited for the whole tail's GPU work, once a frame, 0.9-1.6 ms with shadow_lock held (24 karts,
+// Ryzen 7 5700X3D, RX 7900 XT, 30/12/2026).
+static _Thread_local int cpu_side;
+
+// A directly imported or placed pool shares the game's own bytes. No later shadow sync can hold its writes back.
+// Both the cache hit and the pool lookup must keep such a submission on its full fence.
+static void resolve_read(const PoolRec *r, uint64_t lo, uint64_t hi) {
+    if (!r || cpu_side) return;
+    if (vk_exec_tail && (!r->smap || race_on != 2)) vk_sync_cut_cancel();
+    if (race_on > 0 && r->smap) race_note(r, lo, hi);
+}
+
+int vk_mem_resolve_cpu(uint64_t addr, uint64_t size, VkMemSpan *out) {
+    static int on = -1;
+    int m = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (m < 0) __atomic_store_n(&on, m = rt_knob("RACE_GPU_ONLY", "1"), __ATOMIC_RELAXED);
+    cpu_side = RT_KNOB_ON(m);
+    int ok = vk_mem_resolve(addr, size, out);
+    cpu_side = 0;
+    return ok;
+}
+
 int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
     memset(out, 0, sizeof *out);
     uint64_t g = __atomic_load_n(&pool_gen, __ATOMIC_ACQUIRE), end = addr + size;
     const ResolveHit *h = rhit_slot(addr);
-    if (end >= addr && h->gen == g && addr >= h->lo && end <= h->hi) {
+    if (!hit_holds(h, g, addr, end)) h = dhit_slot(addr);
+    if (hit_holds(h, g, addr, end)) {
         out->buffer = h->buf;
         out->offset = addr - h->base;
         out->avail = h->end - addr;
@@ -350,7 +391,7 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
         if (h->alloc) out->alloc_offset = out->offset;
         if (vk_guard_on() && h->pool) vk_guard_note(&((PoolRec *)h->pool)->use);
         if (shadow_live && h->pool && ((PoolRec *)h->pool)->smap && !((PoolRec *)h->pool)->stouched) shadow_touch(h->pool);
-        if (race_on > 0 && h->pool && ((PoolRec *)h->pool)->smap) race_note(h->pool, addr, end);
+        if (race_on > 0 || vk_exec_tail) resolve_read(h->pool, addr, end);
         if (resolve_check_on()) {
             VkMemSpan s;
             if (!resolve_locked(addr, size, &s) || memcmp(&s, out, sizeof s))
@@ -364,7 +405,21 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
     return ok;
 }
 
-// The pool index lookup under the lock; a non-overlapped import or physical pool goes into the address's cache slot.
+// Nothing else of the pool index lies over e: pidx_find picks it for any range inside. pool_lock held.
+static int pidx_alone(const pidx_ent *e) {
+    int i = (int)(e - pool_index.e);
+    return (i == 0 || pool_index.maxhi[i - 1] <= e->lo) && (i + 1 == pool_index.n || pool_index.e[i + 1].lo >= e->hi);
+}
+
+// pool_lock held: [lo, hi) of the GPU's own memory is buf from offset off on, for dhit (not with MKW_GPU_GUARD, which
+// notes each use of the pool and its chunk).
+static void dhit_fill(uint64_t addr, uint64_t lo, uint64_t hi, VkBuffer buf, uint64_t off, VmaAllocation alloc) {
+    if (vk_guard_on()) return;
+    *dhit_slot(addr) = (ResolveHit){.gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED), .lo = lo, .hi = hi, .base = lo - off,
+                                    .end = hi, .buf = buf, .alloc = alloc, .cls = VK_MCLS_DEVICE};
+}
+
+// The pool index lookup under the lock; a pool nothing else overlaps goes into the address's cache slot.
 static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
     memset(out, 0, sizeof *out);
     plat_mutex_lock_shared(&pool_lock);
@@ -391,8 +446,7 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
     }
     int ok = 0;
     if (r && r->kind == POOL_IMPORT && r->buf != VK_NULL_HANDLE) {
-        int i = (int)(e - pool_index.e);
-        if ((i == 0 || pool_index.maxhi[i - 1] <= e->lo) && (i + 1 == pool_index.n || pool_index.e[i + 1].lo >= e->hi)) {
+        if (pidx_alone(e)) {
             ResolveHit *h = rhit_slot(addr);
             h->gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED);   // stable: changed only under the exclusive lock
             h->lo = e->lo, h->hi = e->hi, h->buf = r->buf, h->cls = rec_class(r);
@@ -406,7 +460,7 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
         out->offset = addr - r->import_lo;
         out->avail = r->import_hi - addr;
         if (r->smap && !r->stouched) shadow_touch(r);
-        if (race_on > 0 && r->smap) race_note(r, addr, addr + size);
+        if (race_on > 0 || vk_exec_tail) resolve_read(r, addr, addr + size);
         if (vk_guard_on()) vk_guard_note(&r->use);
         ok = 1;
     } else if (r && r->kind == POOL_PHYS) {
@@ -420,6 +474,7 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
             out->alloc = k->alloc;
             out->cls = VK_MCLS_DEVICE;
             ok = out->avail >= size;
+            if (ok && pidx_alone(e)) dhit_fill(addr, r->lo + i * ch, r->lo + i * ch + chunk_len(r, (uint32_t)i), k->buf, 0, k->alloc);
         }
     } else if (r && r->kind == POOL_VIRT) {
         uint64_t rel = addr - r->lo, k = rel / NVN_VPOOL_PAGE;
@@ -447,6 +502,10 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
             out->cls = VK_MCLS_DEVICE;
             ok = out->avail >= size;
             if (ok && !ph->used) plat_xchg32(&ph->used, 1);   // read first: the flag is only ever set
+            if (ok && pidx_alone(e)) {   // from its page on: the run's pages before it have slots of their own
+                uint64_t lo = r->lo + k * NVN_VPOOL_PAGE;
+                dhit_fill(addr, lo, lo + (end - r->pt[k].off), ph->chunks[ci].buf, r->pt[k].off - base, ph->chunks[ci].alloc);
+            }
         }
     }
     if (ok && !r->used) plat_xchg32(&r->used, 1);

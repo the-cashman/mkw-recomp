@@ -37,6 +37,11 @@
 // blocks of 64 of system memory the CPU sees (type 4) 17 and 19. In play the 4 MiB buffers of the uniform copies asked
 // for blocks of 64 of that VRAM, with a frame of 46 and 49 ms beside two of the three recorded: now they are made with
 // the first (vk_usnap.c ARENAS). Anything else that grows in that VRAM in a race would still get these blocks.
+//
+// A probe as large as the anchor can ask for another block as soon as a race uses a byte of the spare.
+// On this RADV system two runs of Moo Moo Meadows each made a 64 MiB host block in the race (8 and
+// 14 ms). Check for 16 MiB as with the previous host reserve. Release the anchor before growing,
+// and still make a full half-block reserve if needed. MKW_HEADROOM_RACE=1 skips this extra check.
 
 #include "cfg.h"
 #include "host.h"
@@ -57,6 +62,7 @@ static struct {
     volatile int64_t made;     // blocks this thread brought in
     volatile int64_t other;    // how often that was (full blocks, large dedicated)
     VmaAllocation anchor[64]; // per memory type: the allocation that keeps the newest spare block from being deleted
+    int race, race_makes;       // this thread's: a race runs; MKW_HEADROOM_RACE
 } H;
 
 // VMA's own block size for the type (CalcPreferredBlockSize), from its heap sizes: MKW_GPU_MEM_LIMIT caps them. With
@@ -113,6 +119,19 @@ static int top_up(const VkCtx *c, uint32_t type) {
     VmaAllocationCreateInfo ai = {.flags = grow ? 0 : VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT,
                                   .usage = VMA_MEMORY_USAGE_UNKNOWN};
     VmaAllocation a;
+    if (H.race && !H.race_makes) {
+        VkMemoryRequirements low = req;
+        if (low.size > (16ull << 20)) low.size = 16ull << 20;
+        VmaAllocationCreateInfo in_blocks = {.flags = VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT, .usage = VMA_MEMORY_USAGE_UNKNOWN};
+        if (vmaAllocateMemory(c->vma, &low, &in_blocks, &a, NULL) == VK_SUCCESS) {
+            vmaFreeMemory(c->vma, a);
+            return 1;
+        }
+        if (H.anchor[type]) {
+            drop_anchor(c, type);
+            return 1;
+        }
+    }
     int64_t before = H.made;
     if (vmaAllocateMemory(c->vma, &req, &ai, &a, NULL) != VK_SUCCESS) {
         if (!grow) drop_anchor(c, type);   // the spare block is in use and no other may come: the anchor's room to them
@@ -145,12 +164,14 @@ static void headroom_main(void *arg) {
     __atomic_store_n(&H.tid, plat_thread_id(), __ATOMIC_RELEASE);
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     uint64_t watch = 0;   // memory types seen so far
+    H.race_makes = rt_knob("HEADROOM_RACE", "0") != 0;
     for (;;) {
         if (watch) plat_event_wait_ns(&H.ev, (uint64_t)HR_PERIOD_MS * 1000000u);
         else plat_event_wait(&H.ev);
         watch |= (uint64_t)plat_xchg64(&H.types, 0);
         plat_mutex_lock(&H.lock);
         const VkCtx *c = H.stop ? NULL : vk_ctx();
+        H.race = race_scene_on();
         for (uint32_t t = 0; c && t < c->mem_props.memoryTypeCount && t < 64; t++)
             if (watch >> t & 1 && !top_up(c, t)) watch &= ~(1ull << t);
         if (plat_xchg32(&H.drop, 0) && c)   // after the top-ups: a block they made goes too

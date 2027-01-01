@@ -34,14 +34,16 @@ static void *grow(void *p, int *cap, size_t elem) {
 
 typedef struct { VkBuffer buf; VmaAllocation alloc; uint8_t *map; uint64_t size, used; } Chunk;
 typedef struct { uint64_t addr, size; int own; } Range;   // own: reported at the fence here (vk_exec_written.c)
+// The ranges its commands write, reported with the game's side effects of the fence (vk_completion_add_game), which may
+// run before the command buffer's own resources can go (MKW_FENCE_CUT): a block of its own, gone with that callback.
+typedef struct { Range *r; int n, c; } Written;
 struct CbRes {
     Chunk *chunks;
     int nchunks, cchunks;
     VkDescriptorPool *pools;
     int npools, cpools;
-    Range *written;
-    int nwritten, cwritten;
-    int32_t *wslot;    // open-addressing index of written (-1 empty), 2 * cwritten slots: note_written's lookup
+    Written *w;        // NULL: none noted since the start or the cut
+    int32_t *wslot;    // open-addressing index of w->r (-1 empty), 2 * w->c slots: note_written's lookup
 };
 
 _Thread_local CbRes *cur;
@@ -63,22 +65,98 @@ void vk_exec_cb_pools(int64_t *made, int *spare) {
 }
 
 static void written_one(void *ctx, int i) {
-    const CbRes *r = ctx;
-    if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
+    const Written *w = ctx;
+    if (w->r[i].own) vk_gpu_written(w->r[i].addr, w->r[i].size);
+}
+
+static void written_done(void *arg) {   // completion thread
+    Written *w = arg;
+    // MKW_WB_PAR: a callback with enough bytes to compare shares its ranges out (vk_wb_par.c)
+    uint64_t wbytes = 0;
+    int nown = 0;
+    for (int i = 0; i < w->n; i++)
+        if (w->r[i].own) wbytes += w->r[i].size, nown++;
+    if (nown >= 4 && wbytes >= (256u << 10)) vk_wb_par(w->n, written_one, w);
+    else
+        for (int i = 0; i < w->n; i++) written_one(w, i);
+    free(w->r), free(w);
+}
+
+// MKW_WB_JOIN: the lists of a submission's threads as one job. Ranges that overlap go to one thread, in the order they had;
+// the others share no byte. The large ones first, each sliced among the threads that have nothing else left (merge_back): of
+// 11.5 MiB a frame the largest range is 2.4, a fifth, and four are half of it, so a list ended when its largest did.
+typedef struct { uint64_t lo, hi; int seq; } Item;
+typedef struct { uint64_t bytes; int from, n; } Group;   // items [from, from + n)
+static struct { Item *it, *tmp; Group *g; int ct, cm, cg; } J;   // completion thread
+
+static void group_one(void *ctx, int i) {
+    (void)ctx;
+    const Group *g = &J.g[i];
+    for (int k = g->from; k < g->from + g->n; k++) vk_gpu_written(J.it[k].lo, J.it[k].hi - J.it[k].lo);
+}
+
+static void items_by_lo(int n) {   // a merge sort, equal ones as they were
+    for (int w = 1; w < n; w *= 2) {
+        for (int a = 0; a < n; a += 2 * w) {
+            int m = a + w < n ? a + w : n, e = a + 2 * w < n ? a + 2 * w : n, i = a, j = m;
+            for (int k = a; k < e; k++) J.tmp[k] = j >= e || (i < m && J.it[i].lo <= J.it[j].lo) ? J.it[i++] : J.it[j++];
+        }
+        Item *t = J.it;
+        J.it = J.tmp, J.tmp = t;
+        int c = J.ct;
+        J.ct = J.cm, J.cm = c;
+    }
+}
+
+#define LARGE (64u << 10)
+static int groups_make(int n) {   // the items, by lo, into groups: the large ones first, by size
+    int ng = 0, large = 0;
+    for (int i = 0, e; i < n; i = e) {
+        uint64_t hi = J.it[i].hi, bytes = hi - J.it[i].lo;
+        for (e = i + 1; e < n && J.it[e].lo < hi; e++) {
+            bytes += J.it[e].hi - J.it[e].lo;
+            if (J.it[e].hi > hi) hi = J.it[e].hi;
+            for (int k = e; k > i && J.it[k - 1].seq > J.it[k].seq; k--) {
+                Item t = J.it[k];
+                J.it[k] = J.it[k - 1], J.it[k - 1] = t;
+            }
+        }
+        if (ng == J.cg) J.g = grow(J.g, &J.cg, sizeof *J.g);
+        Group g = {bytes, i, e - i};
+        int at = ng++;
+        if (bytes >= LARGE) {
+            J.g[at] = J.g[large], at = large++;
+            for (; at && J.g[at - 1].bytes < bytes; at--) J.g[at] = J.g[at - 1];
+        }
+        J.g[at] = g;
+    }
+    return ng;
+}
+
+void vk_exec_written_all(void **arg, int nw) {   // completion thread
+    int n = 0;
+    uint64_t bytes = 0;
+    for (int k = 0; k < nw; k++) {
+        Written *w = arg[k];
+        for (int i = 0; i < w->n; i++) {
+            if (!w->r[i].own || !w->r[i].size) continue;
+            while (n >= J.ct) J.it = grow(J.it, &J.ct, sizeof *J.it);
+            while (n >= J.cm) J.tmp = grow(J.tmp, &J.cm, sizeof *J.tmp);
+            J.it[n] = (Item){w->r[i].addr, w->r[i].addr + w->r[i].size, n};
+            n++, bytes += w->r[i].size;
+        }
+        free(w->r), free(w);
+    }
+    items_by_lo(n);
+    int ng = groups_make(n);
+    if (bytes >= (256u << 10)) vk_wb_par_nest(ng, group_one, NULL);
+    else
+        for (int i = 0; i < ng; i++) group_one(NULL, i);
 }
 
 static void cb_done(void *arg) {   // completion thread
     CbRes *r = arg;
     VkCtx *c = vk_ctx();
-    // MKW_WB_PAR: a callback with enough bytes to compare shares its ranges out (vk_wb_par.c)
-    uint64_t wbytes = 0;
-    int nown = 0;
-    for (int i = 0; i < r->nwritten; i++)
-        if (r->written[i].own) wbytes += r->written[i].size, nown++;
-    if (nown >= 4 && wbytes >= (256u << 10)) vk_wb_par(r->nwritten, written_one, r);
-    else
-        for (int i = 0; i < r->nwritten; i++)
-            if (r->written[i].own) vk_gpu_written(r->written[i].addr, r->written[i].size);
     for (int i = 0; i < r->npools; i++) {
         vkResetDescriptorPool(c->device, r->pools[i], 0);
         plat_mutex_lock(&spare_lock);
@@ -94,7 +172,7 @@ static void cb_done(void *arg) {   // completion thread
         plat_mutex_unlock(&spare_lock);
         if (!kept) vmaDestroyBuffer(c->vma, r->chunks[i].buf, r->chunks[i].alloc);
     }
-    free(r->written), free(r->wslot), free(r->pools), free(r->chunks), free(r);
+    free(r->wslot), free(r->pools), free(r->chunks), free(r);
 }
 
 CbRes *cb_res_new(VkExec *ex) {
@@ -185,8 +263,9 @@ static uint32_t wslot_of(uint64_t addr, uint64_t size, int cap) {
 }
 
 static void wslot_put(CbRes *r, int i) {
-    uint32_t k = wslot_of(r->written[i].addr, r->written[i].size, r->cwritten);
-    while (r->wslot[k] >= 0) k = (k + 1) & (uint32_t)(2 * r->cwritten - 1);
+    const Written *w = r->w;
+    uint32_t k = wslot_of(w->r[i].addr, w->r[i].size, w->c);
+    while (r->wslot[k] >= 0) k = (k + 1) & (uint32_t)(2 * w->c - 1);
     r->wslot[k] = i;
 }
 
@@ -217,28 +296,39 @@ void wpage_note(const VkExec *ex, uint64_t addr, uint64_t size, const char *what
 
 void note_written(VkExec *ex, uint64_t addr, uint64_t size) {
     wpage_note(ex, addr, size, "storage");
+    if (vk_exec_tail) vk_sync_cut_cancel();   // MKW_FENCE_CUT: the game may read what comes after the cut
     CbRes *r = cb_res(ex);
-    if (r->cwritten)
-        for (uint32_t k = wslot_of(addr, size, r->cwritten); r->wslot[k] >= 0; k = (k + 1) & (uint32_t)(2 * r->cwritten - 1))
-            if (r->written[r->wslot[k]].addr == addr && r->written[r->wslot[k]].size == size) return;
-    if (r->nwritten == r->cwritten) {
-        r->written = grow(r->written, &r->cwritten, sizeof *r->written);   // powers of two from 8: a mask indexes wslot
+    if (!r->w) {
+        if (!(r->w = calloc(1, sizeof *r->w))) rt_fatal("vk: out of memory");
+        vk_completion_ent((VkCompletionEnt){ex->fence, written_done, r->w, VK_DUE_WB});
+    }
+    Written *w = r->w;
+    if (w->c)
+        for (uint32_t k = wslot_of(addr, size, w->c); r->wslot[k] >= 0; k = (k + 1) & (uint32_t)(2 * w->c - 1))
+            if (w->r[r->wslot[k]].addr == addr && w->r[r->wslot[k]].size == size) return;
+    if (w->n == w->c) {
+        w->r = grow(w->r, &w->c, sizeof *w->r);   // powers of two from 8: a mask indexes wslot
         free(r->wslot);
-        if (!(r->wslot = malloc(sizeof *r->wslot * 2 * (size_t)r->cwritten))) rt_fatal("vk: out of memory");
-        memset(r->wslot, 0xff, sizeof *r->wslot * 2 * (size_t)r->cwritten);
-        for (int i = 0; i < r->nwritten; i++) wslot_put(r, i);
+        if (!(r->wslot = malloc(sizeof *r->wslot * 2 * (size_t)w->c))) rt_fatal("vk: out of memory");
+        memset(r->wslot, 0xff, sizeof *r->wslot * 2 * (size_t)w->c);
+        for (int i = 0; i < w->n; i++) wslot_put(r, i);
     }
     int own = vk_exec_wshare_owner(ex->fence, addr, size);   // kept either way: the lookup above skips it next time
-    r->written[r->nwritten++] = (Range){addr, size, own};
-    wslot_put(r, r->nwritten - 1);
+    w->r[w->n++] = (Range){addr, size, own};
+    wslot_put(r, w->n - 1);
     if (own) vk_mem_gpu_pending(addr, size);
 }
 
 void vk_exec_written_share(VkExec *ex) {
     vk_exec_wshare_set(ex->fence);
-    if (cur && cur_fence == ex->fence)   // what this thread noted of the submission before its chunks
-        for (int i = 0; i < cur->nwritten; i++)
-            if (cur->written[i].own) vk_exec_wshare_owner(ex->fence, cur->written[i].addr, cur->written[i].size);
+    if (cur && cur_fence == ex->fence && cur->w)   // what this thread noted of the submission before its chunks
+        for (int i = 0; i < cur->w->n; i++)
+            if (cur->w->r[i].own) vk_exec_wshare_owner(ex->fence, cur->w->r[i].addr, cur->w->r[i].size);
+}
+
+void vk_exec_written_cut(VkExec *ex) {
+    vk_exec_wshare_set(ex->fence);
+    if (cur && cur_fence == ex->fence) cur->w = NULL;
 }
 
 VkDescriptorSet alloc_set(VkExec *ex, VkDescriptorSetLayout layout) {
@@ -350,6 +440,9 @@ void bind_vertex_buffers(VkExec *ex, uint32_t streams) {
     // (vk_mem_gen, read before any resolve), resolves to that buffer again: most draws change one stream or none.
     uint64_t gen = vk_mem_gen();
     int same_gen = B.vb_valid && B.vgen == gen;
+    // The same streams from the same ranges, none of them the snapshot's: what is bound stays (the loops below find
+    // nothing to change). Most draws; filling, comparing and copying all 17 was 3.5 % of the chunk threads' cycles.
+    if (same_gen && dyn && !seg_cap && !B.vsnap && B.vin_used == streams && !memcmp(B.vin, ex->vbuf, sizeof B.vin)) return;
     uint64_t vsnap_max = seg_cap ? 0 : vk_usnap_vbuf_max();   // MKW_SEG keeps a segment's buffers: not a copy's
     uint32_t vsnap = 0;
     for (int b = 0; b < 17; b++) {
@@ -375,6 +468,7 @@ void bind_vertex_buffers(VkExec *ex, uint32_t streams) {
             seg_cap_span(r->address, &o, sp.buffer);
         }
         uint64_t n = r->size && r->size < sp.avail ? r->size : sp.avail;
+        if (vk_exec_tail) vk_mem_tail_read(&sp, r->address, n);
         vb[b] = sp.buffer, vo[b] = sp.offset, vsz[b] = n, vcls[b] = sp.cls, vpool[b] = sp.pool;
     }
     memcpy(B.vcls, vcls, sizeof vcls), memcpy(B.vpool, vpool, sizeof vpool);

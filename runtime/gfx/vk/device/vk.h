@@ -352,7 +352,10 @@ void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size);
 void *vk_usnap_take(const uint64_t *handles, int n);  // MKW_USNAP_AT_SUBMIT (vk_usnap_take.c), on the submitting thread:
                                                       // the copy, which travels with the submission (NULL none)
 void vk_usnap_take_use(void *take);                   // the replay thread, before recording: the next one to begin
-void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence);
+// apart (MKW_WALK_AHEAD): made on the thread "vk usnap", vk_usnap_join waits for its layout (the bindings can be resolved)
+// and vk_usnap_copied for its bytes, before anything of the submission goes to the GPU
+void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence, int apart);
+void vk_usnap_copied(void);
 void vk_usnap_join(void);   // MKW_USNAP_SPLIT: the whole snapshot of the submission in place (replay thread)
 void vk_usnap_end(uint64_t fence);
 int vk_usnap_find(uint64_t addr, uint64_t n, uint64_t align, VkDescriptorBufferInfo *out);
@@ -423,8 +426,9 @@ void vk_mem_gpu_pending(uint64_t addr, uint64_t size);
 void vk_gpu_written(uint64_t addr, uint64_t size);
 // MKW_WB_PAR (vk_wb_par.c): fn(ctx, i) for i in [0, n) on the caller and a pool; serial when off or nested
 void vk_wb_par(int n, void (*fn)(void *, int), void *ctx);
+void vk_wb_par_nest(int n, void (*fn)(void *, int), void *ctx);   // its items may call vk_wb_par in their turn
 int vk_wb_par_threads(void);   // threads besides the caller (0: off)
-int vk_wb_par_inside(void);    // 1 on a thread running a vk_wb_par item
+int vk_wb_par_inside(void);    // 1 on a thread running a vk_wb_par item, where another vk_wb_par is serial
 uint64_t vk_merge_back_probe(int runs, int cw, uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base,
                              uint64_t *gpu);   // --probe-merge: one write-back by either implementation (vk_mem_merge.c)
 int vk_mem_mirror_probe(uint64_t addr);   // --probe-vkexec: the pool at addr gets its mirror as on a first buffer use;
@@ -491,6 +495,8 @@ void vk_headroom_stop(void);   // before vmaDestroyAllocator
 int vk_vram_live(uint64_t *usage, uint64_t *budget);
 void vk_headroom_drop(void);   // the spare blocks held ahead go (MKW_TEX_RACE_PURGE)
 int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out);   // 1 when all of [addr, addr+size) is backed
+void vk_mem_tail_read(const VkMemSpan *sp, uint64_t addr, uint64_t size);   // after a one-byte lookup in the tail
+int vk_mem_resolve_cpu(uint64_t addr, uint64_t size, VkMemSpan *out);   // the same where only the CPU uses the bytes
 int vk_mem_virt_phys(uint64_t addr, uint64_t *phys);   // virtual pool page at addr: 1 and the GPU address it maps to
 
 // Sparse textures as Vulkan sparse images (vk_sparse.c). create: 1 and *img for a sparse texture of a virtual pool
@@ -723,6 +729,7 @@ void vk_crumb_cs(uint32_t id, const uint8_t *cs);   // a dispatch mark's compute
 void vk_crumbs_report(void);     // at a device loss (vk_exec_recent_log), once
 void vk_crumbs_report_hang(void);   // the same marks while the GPU makes no progress and no loss is reported (vk_sync.c)
 VkFormat vk_texture_view_format(const VkTexImage *img, VkFormat want);   // a target view's format the image allows
+int vk_texture_get_ready(const tex_t *t, const VkTexImage **out);   // that without making anything; 0: it takes vk_texture_get
 const VkTexImage *vk_texture_get(const tex_t *t);   // created and made current; NULL for BUFFER or unmapped formats
 // A texture slot; a slot whose texture was finalized follows the live texture at the same storage (hle_nvn.c).
 const VkTexImage *vk_texture_by_id(int id, view_t *view, int *has_view);
@@ -808,7 +815,7 @@ void vk_texture_storage_census_log(void);   // how many images were ever bound a
 uint64_t vk_texture_last_write(const tex_t *t);    // timeline value of the newest submission recorded to write it; 0: none
 size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint64_t row, uint64_t img);   // bytes ReadTexels spans; 0 for a bad region
 int vk_texture_small_dirty(void);                   // a small or pitch mirrored target holds GPU texels its storage lacks
-int vk_texture_wb_prerecord(VkCommandBuffer cb, uint64_t fence, int cut);   // MKW_TEX_WB_PRE: their copies, at a submission's end or cut
+int vk_texture_wb_prerecord(VkCommandBuffer cb, uint64_t fence, int *cut_ok);   // NULL at the end, else clear if a copy is missing
 void vk_texture_write_back_small(uint64_t fence);   // writes those rendered by work up to fence back to storage
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written);   // vk_dump
 int vk_texture_slot_swz(int id, uint8_t swz[4]);    // vk_dump: swizzle of the descriptor in slot id
@@ -865,6 +872,15 @@ uint64_t vk_sync_reserve(void);            // asynchronous replay: the value the
 int vk_sync_fence_wait(uint64_t value, uint64_t timeout_ns);   // 1 when done; 0 on timeout or a value never submitted
 uint64_t vk_sync_fence_done(void);         // highest done value
 uint64_t vk_sync_done_at(uint64_t value);  // when it was seen done, 0 not yet (one long past: a later moment)
+// The game can resume after the last part is submitted and the GPU reaches the cut before the temporal upscaler
+// (MKW_FENCE_CUT, vk_exec.c vk_exec_fence_cut). What the GPU still reads or draws after the cut goes by done.
+int vk_sync_game_wait(uint64_t value, uint64_t timeout_ns);
+uint64_t vk_sync_game_done(void);
+uint64_t vk_sync_game_submit(const uint64_t *handles, int n);   // vk_sync_submit for a submission of the game
+VkCommandBuffer vk_sync_cut(void);         // remember a proposed cut until the whole recording is submitted
+void vk_sync_cut_cancel(void);             // the submission being recorded: it does not, after all
+uint64_t vk_sync_cut_rest_ns(void);        // estimated host nanoseconds left at a cut callback, zero otherwise
+extern _Thread_local int vk_exec_tail;     // replay thread: recording what comes after the cut
 uint64_t vk_sync_fence_queued(void);       // newest value with a part on the GPU queue
 uint64_t vk_mem_wb_need_take(uint64_t fence);   // MKW_WB_ORDER: the earlier value whose write-back the part waits for
 // vk_timeline.c (MKW_TRACE_TL=1, a measurement): each frame's submissions on one clock, a line every 600 frames.
@@ -914,10 +930,18 @@ void vk_pt_flush(uint64_t frame, uint64_t frames);   // the log lines now, over 
 // Runs fn(arg) on the completion thread once fence is done on the GPU (event writes, counter reports, sync state).
 // Callbacks run in the order they were added, after those of earlier values; a value already done runs at once there.
 void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg);
+// A side effect the game sees once its fence wait ends (write-backs, events, reports), in a queue of their own: with a
+// cut (MKW_FENCE_CUT) they run when the submission's part before it is done, the others when all of it is.
+void vk_completion_add_game(uint64_t fence, void (*fn)(void *), void *arg);
 // MKW_REPLAY_PAR: while a list is set on a thread, its vk_completion_add calls go to the list instead, so the chunks
 // recorded on several threads hand their callbacks to the queue in op order (the caller adds each entry afterwards).
-typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } VkCompletionEnt;
+// game: 0 not the game's; else one of these. MKW_WB_JOIN (vk_sync.c run_due) runs the VK_DUE_WB of a submission together, where the
+// first of them stands, past VK_DUE_PASS ones (a report, an event) but not past any other.
+enum { VK_DUE_GAME = 1, VK_DUE_PASS, VK_DUE_WB };
+typedef struct { uint64_t fence; void (*fn)(void *); void *arg; int game; } VkCompletionEnt;
+void vk_exec_written_all(void **w, int n);   // vk_exec_cb.c: the args of a submission's VK_DUE_WB entries, as one job
 typedef struct { VkCompletionEnt *e; int n, cap; } VkCompletionList;
+void vk_completion_ent(VkCompletionEnt e);
 void vk_completion_defer(VkCompletionList *l);   // NULL: add at once again
 // gfx_vulkan_backend (vk_backend.c): presents go to a present thread and run after the submissions made before them.
 void rdoc_init(void);                     // runtime/rdoc.c: MKW_RDOC debug capture; before vkCreateInstance

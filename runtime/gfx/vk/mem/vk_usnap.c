@@ -344,7 +344,7 @@ void usnap_sort(RngVec *v) {
 // Keeps the GPU writes of submissions that are not done, merged into disjoint ranges sorted by lo (the terrain rewrites
 // one block before every draw: hundreds of equal entries), each with the newest fence among its parts.
 static void wr_prune(void) {
-    uint64_t done = vk_sync_fence_done();
+    uint64_t done = vk_sync_game_done();   // (their bytes are in the game's memory then)
     int n = 0;
     for (int i = 0; i < U.nwr; i++)
         if (U.wr[i].fence > done) U.wr[n++] = U.wr[i];
@@ -459,6 +459,14 @@ static void copy_slice(void *ctx, uint32_t k) {   // ctx: the arena's map; the s
         mem_copy_out(map + U.reg[i].off, U.reg[i].lo, U.reg[i].hi - U.reg[i].lo);
 }
 
+static void copy_slice_both(void *ctx, uint32_t k) {   // into the cached copy first (vk_usnap_peek), then the arena
+    uint8_t *map = ctx;
+    for (int i = (int)SL[k].base; i < (int)SL[k].base + SL[k].n; i++) {
+        mem_copy_out(U.host + U.reg[i].off, U.reg[i].lo, U.reg[i].hi - U.reg[i].lo);
+        memcpy(map + U.reg[i].off, U.host + U.reg[i].off, U.reg[i].hi - U.reg[i].lo);
+    }
+}
+
 // MKW_USNAP_AT_SUBMIT: the same by slices from the submit's copy (ctx: the take), guest memory where it lacks a
 // region. Serial on the replay thread it held up the whole submission (no head batch with a take): 5 MiB a submission
 // with MKW_USNAP_SSBO=64 and MKW_USNAP_VBUF (s85, 30/11/2026). MKW_USNAP_TAKE_PAR=0: serial, as before, to measure.
@@ -567,17 +575,18 @@ static struct { Reg *reg; int nreg, creg; Arena *arena; RngVec col; } H;
 static struct {
     PlatMutex lock;
     PlatCond cv;
-    int started, state, ok;   // state: 0 idle, 1 asked, 2 done
+    int started, state, ok;   // state: 0 idle, 1 asked, 2 done (apart: its layout, the bytes follow: copied)
+    int apart, copied;
     const uint64_t *handles;
     int n;
     uint64_t fence;
-} P2 = {.lock = PLAT_MUTEX_INIT};
+} P2 = {.lock = PLAT_MUTEX_INIT, .copied = 1};
 typedef struct { uint64_t addr, n, pos; } Pend;
 static Pend *pend;
 static int npend, cpend;
 static int split_now;   // this submission's whole snapshot is coming (replay thread; drops under drop_lock)
 static void drop_apply(uint64_t addr, uint64_t n, uint64_t pos);
-static int snap_full(const uint64_t *handles, int n, uint64_t fence, UsnapTake *take);
+static int snap_full(const uint64_t *handles, int n, uint64_t fence, UsnapTake *take, int apart);
 
 static int is_draw(uint32_t op) { return op == OP_DRAW || op == OP_DRAW_IDX || op == OP_DRAW_IDX_IND || op == OP_DRAW_MESH; }
 
@@ -599,6 +608,25 @@ static void collect_upto(RngVec *v, const op_hdr *h, int depth, int *left) {
     }
 }
 
+static void p2_ready(int ok) {   // the whole snapshot's layout: p2_join goes on
+    plat_mutex_lock(&P2.lock);
+    P2.ok = ok;
+    __atomic_store_n(&P2.state, 2, __ATOMIC_RELEASE);
+    plat_cond_broadcast(&P2.cv);
+    plat_mutex_unlock(&P2.lock);
+}
+
+// MKW_WALK_AHEAD: the snapshot's bytes are in place (they are copied after its layout is given out).
+void vk_usnap_copied(void) {
+    for (int i = 0; i < 200; i++) {
+        if (__atomic_load_n(&P2.copied, __ATOMIC_ACQUIRE)) return;
+        plat_pause();
+    }
+    plat_mutex_lock(&P2.lock);
+    while (!P2.copied) plat_cond_wait(&P2.cv, &P2.lock);
+    plat_mutex_unlock(&P2.lock);
+}
+
 static void p2_main(void *arg) {
     (void)arg;
     plat_mutex_lock(&P2.lock);
@@ -607,16 +635,17 @@ static void p2_main(void *arg) {
         plat_mutex_unlock(&P2.lock);
         vk_frame_thread();
         vk_place_helper();
-        int ok = snap_full(P2.handles, P2.n, P2.fence, NULL);
+        int ok = snap_full(P2.handles, P2.n, P2.fence, NULL, P2.apart);
+        if (!P2.apart || !ok) p2_ready(ok);
         plat_mutex_lock(&P2.lock);
-        P2.ok = ok;
-        __atomic_store_n(&P2.state, 2, __ATOMIC_RELEASE);
+        __atomic_store_n(&P2.copied, 1, __ATOMIC_RELEASE);
         plat_cond_broadcast(&P2.cv);
     }
 }
 
 static void p2_join(void) {   // replay thread
     if (!split_now) return;
+    for (int i = 0; i < 4000 && __atomic_load_n(&P2.state, __ATOMIC_ACQUIRE) == 1; i++) plat_pause();   // nearly there
     plat_mutex_lock(&P2.lock);
     while (P2.state == 1) plat_cond_wait(&P2.cv, &P2.lock);
     P2.state = 0;
@@ -661,7 +690,21 @@ static int snap_head(const uint64_t *handles, int n) {
     return 1;
 }
 
-void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence) {
+static void p2_start(void) {
+    if (P2.started) return;
+    plat_cond_init(&P2.cv);
+    if (!plat_thread_spawn(p2_main, NULL, "vk usnap", 0)) rt_fatal("vk: cannot start the uniform snapshot thread");
+    P2.started = 1;
+}
+
+static void p2_ask(const uint64_t *handles, int n, uint64_t fence, int apart) {
+    plat_mutex_lock(&P2.lock);
+    P2.handles = handles, P2.n = n, P2.fence = fence, P2.apart = apart, P2.copied = 0, P2.state = 1;
+    plat_cond_broadcast(&P2.cv);
+    plat_mutex_unlock(&P2.lock);
+}
+
+void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence, int apart) {
     if (!U.mode) U.mode = rt_knob("UBO_SNAPSHOT", "1") + 1;   // stored +1: 0 is "not read yet"
     U.on = 0, U.fence = fence, U.gen++;
     summary(0);
@@ -672,28 +715,27 @@ void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence) {
         U.off_subs++;
         return;
     }
+    if (apart && !take && !vk_spec_mode() && !vk_spec_census_on() && !vk_st_planned()) {   // MKW_WALK_AHEAD
+        p2_start();
+        H.nreg = 0, U.nreg = 0, split_now = 1, U.on = 1;
+        p2_ask(handles, n, fence, 1);
+        return;
+    }
     static int split = -1;
     if (split < 0) split = rt_knob("USNAP_SPLIT", "1");
     if (RT_KNOB_ON(split) && !take && !(vk_spec_mode() || vk_spec_census_on() || vk_usnap_host_wanted) && !vk_st_planned() &&
         snap_head(handles, n)) {
-        if (!P2.started) {
-            plat_cond_init(&P2.cv);
-            if (!plat_thread_spawn(p2_main, NULL, "vk usnap", 0)) rt_fatal("vk: cannot start the uniform snapshot thread");
-            P2.started = 1;
-        }
+        p2_start();
         U.nreg = 0, split_now = 1, U.on = 1, U.host_on = 0;
         simtrace("ub", fence, 1, 0);   // MKW_SIMTRACE: the first batch is made (b 1)
-        plat_mutex_lock(&P2.lock);
-        P2.handles = handles, P2.n = n, P2.fence = fence, P2.state = 1;
-        plat_cond_broadcast(&P2.cv);
-        plat_mutex_unlock(&P2.lock);
+        p2_ask(handles, n, fence, 0);
         return;
     }
-    U.on = snap_full(handles, n, fence, take);
+    U.on = snap_full(handles, n, fence, take, 0);
 }
 
 // The whole snapshot into U (the replay thread, or "vk usnap" while the head records from H). 1: made.
-static int snap_full(const uint64_t *handles, int n, uint64_t fence, UsnapTake *take) {
+static int snap_full(const uint64_t *handles, int n, uint64_t fence, UsnapTake *take, int apart) {
     uint64_t t0 = kern_now_ns();
     U.col.n = 0;
     for (int i = 0; i < n; i++)
@@ -741,6 +783,13 @@ static int snap_full(const uint64_t *handles, int n, uint64_t fence, UsnapTake *
         U.chost = total * 2;
         if (!(U.host = malloc(U.chost))) rt_fatal("vk_usnap: out of memory");
     }
+    if (apart) {   // MKW_WALK_AHEAD ("vk usnap"): the bindings can be resolved, the bytes follow
+        p2_ready(1);
+        TexParFn *fn = U.host_on ? copy_slice_both : copy_slice;
+        if (ns > 1) tex_par_for((uint32_t)ns, fn, U.arena->map);
+        else fn(U.arena->map, 0);
+        goto copied;
+    }
     if (eyes) snap_eyes(ns, take), usnap_take_free(take), take = NULL;
     if (!take && !U.host_on) {   // the bytes straight from guest memory: by slices, as merged
         if (ns > 1) tex_par_for((uint32_t)ns, copy_slice, U.arena->map);
@@ -773,6 +822,7 @@ static int snap_full(const uint64_t *handles, int n, uint64_t fence, UsnapTake *
         else memcpy(U.arena->map + U.reg[i].off, src, n);
     }
     usnap_take_free(take);
+copied:
     vmaFlushAllocation(vk_ctx()->vma, U.arena->alloc, 0, all);   // a no-op on coherent memory
     U.subs++, U.regions += (uint64_t)U.nreg, U.bytes += total, U.copy_ns += kern_now_ns() - t0, U.walk_ns += t_walk;
     return 1;
@@ -793,6 +843,7 @@ static int cmp_left_out(uint64_t lo, uint64_t hi) {
 static void hits_flush(void);
 void vk_usnap_end(uint64_t fence) {
     p2_join();
+    vk_usnap_copied();
     hits_flush();
     usnap_take_cmp_fence(fence, cmp_left_out);
     if (U.arena) vk_completion_add(fence, arena_done, U.arena), U.arena = NULL;
@@ -841,10 +892,12 @@ int vk_usnap_find(uint64_t addr, uint64_t n, uint64_t align, VkDescriptorBufferI
         }
         p2_join();
     }
-    // Consecutive bindings mostly fall in the region found last (2.5 % of the replay went to the search, rt-z6).
-    static _Thread_local int last;   // per thread: MKW_REPLAY_PAR
-    int i = last < U.nreg && addr >= U.reg[last].lo && addr < U.reg[last].hi ? last : first_above(addr);
-    last = i;
+    // Consecutive bindings mostly fall in a region found before (2.5 % of the replay went to the search, rt-z6). One hint
+    // per 16 KiB of the address, not one in all: a draw's blocks lie in several regions, so its bindings took the one
+    // hint from each other, and the search was 3.5 % of the chunk threads' time (24 karts, Ryzen 7 5700X3D, 30/12/2026).
+    static _Thread_local int last[64];   // per thread: MKW_REPLAY_PAR
+    int *hint = &last[(addr >> 14 ^ addr >> 20) & 63], i = *hint;
+    if (i >= U.nreg || addr < U.reg[i].lo || addr >= U.reg[i].hi) *hint = i = first_above(addr);
     if (i >= U.nreg) return 0;
     const Reg *r = &U.reg[i];
     if (__atomic_load_n(&r->drop_at, __ATOMIC_ACQUIRE) <= vk_exec_op_pos() || addr < r->lo || addr + n > r->hi) return 0;
@@ -873,7 +926,9 @@ const uint8_t *vk_usnap_peek(uint64_t addr, uint64_t n, uint64_t align) {
     const Reg *r = &U.reg[i];
     if (__atomic_load_n(&r->drop_at, __ATOMIC_ACQUIRE) <= vk_exec_op_pos() || addr < r->lo || addr + n > r->hi) return NULL;
     uint64_t off = r->off + (addr - r->lo);
-    return off % align || !U.host_on ? NULL : U.host + off;
+    if (off % align || !U.host_on) return NULL;
+    vk_usnap_copied();
+    return U.host + off;
 }
 
 // Chunks of one submission record on several threads (MKW_REPLAY_PAR): drops go under drop_lock; vk_usnap_find reads

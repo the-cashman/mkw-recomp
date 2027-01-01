@@ -136,17 +136,38 @@ void shadow_fill(PoolRec *r) {
 int early_mode = -1;
 static int32_t sync_wants;   // syncs waiting for shadow_lock: the early thread lets them in before taking the next pool
 
+// touch_lock held: something is there for the early thread. 1 when it sleeps: the caller signals it once the lock is free
+// (touch_signal). Only the first to come does: signalled at each pool's first use with the lock held, the kernel call made
+// the chunk threads sleep on the lock, ~3 times in a submission's first chunk and ~7 in the slow ones, and their core was
+// another thread's when it was free again (0.4 ms each; 24 karts, Ryzen 7 5700X3D, 30/12/2026).
+// MKW_TOUCH_WAKE (default 1; 0: as before; "ab").
+static int early_sleeps;                          // touch_lock
+static int touch_wake = -1;
+int touch_waker(void) {
+    if (touch_wake < 0) touch_wake = rt_knob("TOUCH_WAKE", "1");
+    if (!RT_KNOB_ON(touch_wake)) {
+        plat_cond_signal(&touch_cv);
+        return 0;
+    }
+    int w = early_sleeps;
+    early_sleeps = 0;
+    return w;
+}
+void touch_signal(int waker) {
+    if (waker) plat_cond_signal(&touch_cv);
+}
+
 void shadow_touch(PoolRec *r) {
     uint64_t f = vk_exec_recording_fence();
     if (f && __atomic_load_n(&r->ssub, __ATOMIC_RELAXED) == f) return;
-    int early = f && early_mode > 0 && RT_KNOB_ON(early_mode);
+    int early = f && early_mode > 0 && RT_KNOB_ON(early_mode), wake = 0;
     plat_mutex_lock(&touch_lock);
     if (!r->stouched) {
         if (early) {
             if (nstouch == cstouch) vk_mem_grow((void **)&stouch, &cstouch, sizeof *stouch);
             stouch[nstouch++] = r;
             r->sfence = f;
-            plat_cond_signal(&touch_cv);
+            wake = touch_waker();
         } else {
             if (nslate == cslate) vk_mem_grow((void **)&slate, &cslate, sizeof *slate);
             slate[nslate++] = r;
@@ -154,6 +175,7 @@ void shadow_touch(PoolRec *r) {
         r->stouched = 1;
     }
     plat_mutex_unlock(&touch_lock);
+    touch_signal(wake);
 }
 
 // vk_pool_fini, after the pool left the index: off the touched list before its record goes.
@@ -204,12 +226,13 @@ static int shadow_merge(PoolRec *r, uint64_t lo, uint64_t hi, const uint8_t *src
         bases[n] = e->mbase, blo[n++] = e->lo;
         if (e->lazy && lazy_check(e->lazy)) bases[n] = lazy_check(e->lazy), blo[n++] = e->lo;   // kept alike
     }
+    if (race_on == 2) race_wait(race_check(r, lo, hi, sync_fence, NULL, 1));
     shadow_inval(r, lo, hi);   // merge_in compares the GPU's bytes with the bases
-    uint8_t *old = race_on > 0 ? merge_base(r, lo, hi) : NULL;   // MKW_SHADOW_RACE: the shadow's bytes before
+    uint8_t *old = race_on == 1 || race_on == 3 ? merge_base(r, lo, hi) : NULL;   // MKW_SHADOW_RACE: the shadow's bytes before
     uint64_t over = merge_over, m = merge_in(r, lo, hi, bases, blo, n, src);
     if (m) shadow_flush(r, lo, hi);
     if (watch_hi && merge_over != over) watch_event("merge-in over the GPU's", lo, hi, sync_fence, merge_over - over);
-    if (old && m) race_check(r, lo, hi, sync_fence, old);
+    if (old && m) race_check(r, lo, hi, sync_fence, old, 0);
     free(old);
     s_merged += m;
     if (watch_hi && m) watch_event("merge-in", lo, hi, sync_fence, m);
@@ -248,6 +271,7 @@ static void shadow_copy(PoolRec *r, uint64_t a, uint64_t b, int i, const uint8_t
     // A read-trapped page still holds the shadow's bytes: copying it would fault and fill it for nothing. The GPU's
     // writes stamp their pages (vk_guest_written), so every sync after a fence would.
     if (src) {
+        if (race_on == 2) race_wait(race_check(r, a, b, sync_fence, NULL, 1));
         memcpy(r->smap + (a - r->import_lo), src, b - a);
         shadow_flush(r, a, b);
         s_copied += b - a;
@@ -259,7 +283,7 @@ static void shadow_copy(PoolRec *r, uint64_t a, uint64_t b, int i, const uint8_t
         for (y = (x & ~0xfffull) + 0x1000; y < b && mem_trapped(y) == t; y += 0x1000) {}
         if (y > b) y = b;
         if (t) continue;
-        if (race_on > 0) race_wait(race_check(r, x, y, sync_fence, NULL));
+        if (race_on > 0) race_wait(race_check(r, x, y, sync_fence, NULL, 0));
         if (watch_hi) watch_copy(r, x, y, sync_fence);
         mem_copy_out(r->smap + (x - r->import_lo), x, y - x);   // MKW_EARLY_READ's watched pages stay watched
         shadow_flush(r, x, y);
@@ -452,7 +476,9 @@ static void early_main(void *arg) {
     for (;;) {
         if ((!nstouch && !want_new) || !RT_KNOB_ON(early_mode)) {   // "ab" switches without a signal: the timeout looks
                                                                        // again
+            early_sleeps = 1;
             plat_cond_wait_ms(&touch_cv, &touch_lock, 50);
+            early_sleeps = 0;
             continue;
         }
         plat_mutex_unlock(&touch_lock);

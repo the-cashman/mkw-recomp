@@ -52,6 +52,8 @@ typedef struct PoolRec {
     uint32_t acc_sub;                  // replay: the last submission that synced the mirror (mirror_sync)
     uint32_t acc_prev;                 // replay: the one that synced it before acc_sub, 0 none (the pre-snap's period)
     uint32_t wb_sub;                   // replay: the last submission that wrote mirror bytes back to guest memory
+    uint64_t direct;                   // atomic: the newest submission whose GPU work wrote the shadow itself, not through
+                                       // the mirror's merge (MKW_MMERGE_MAP)
     uint32_t mgen;                     // gen_lock: every page write stamped up to this generation is in the mirror
                                        // (or in a copy queued before its next use)
     uint64_t fl_lo, fl_hi;             // flush_lock: nvnMemoryPoolFlushMappedRange bytes not copied yet (fl_hi 0: none)
@@ -171,7 +173,9 @@ extern uint64_t merge_over;   // shadow_lock: bytes merge_in gave to the CPU ove
 uint64_t merge_in(PoolRec *r, uint64_t a, uint64_t b, uint8_t *const *bases, const uint64_t *blo, int n,
                   const uint8_t *src);
 typedef struct LazyBase LazyBase;   // vk_mem_lazy.c: a base standing on read-only guest pages
-uint64_t merge_back(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy);
+// mask: a bit per guest page from addr's, 0 where the GPU changed nothing (mmerge_map); NULL: not known
+uint64_t merge_back(uint64_t addr, uint64_t size, const uint8_t *s, const uint8_t *base, LazyBase *lazy, const uint64_t *mask);
+#define MAP_WORDS ((int)(((MERGE_MAX >> 12) + 64) / 64 + 1))   // of such a mask, for a range up to MERGE_MAX
 int lazy_base_on(void);                                                 // MKW_LAZY_BASE for a base taken now
 LazyBase *lazy_take(PoolRec *r, uint64_t lo, uint64_t hi);         // shadow_lock; NULL: copy it as before
 void lazy_materialize(LazyBase *b, uint64_t a, uint64_t e);        // [a, e) into its buffer before writing the base
@@ -200,6 +204,8 @@ extern int nspend;
 int spend_next(int i, uint64_t a, uint64_t b);   // shadow_lock: the first from i on that overlaps [a, b); nspend: none
 extern PlatMutex touch_lock;             // innermost: after shadow_lock (vk_mem_shadow.c)
 extern PlatCond touch_cv;
+int touch_waker(void);                   // touch_lock held, work for the early thread added: 1 when it is to be woken, by
+void touch_signal(int waker);            // touch_signal once touch_lock is free (vk_mem_shadow.c, MKW_TOUCH_WAKE)
 extern uint64_t s_part, s_wb_bytes;      // shadow_lock (s_part also under touch_lock when it changes)
 extern int32_t n_mbase;                  // shadow_lock (read without it): pending writes with a merge base
 extern int n_want;                       // shadow_lock: this part's merge ranges without a base
@@ -209,6 +215,8 @@ void spend_take(void);                   // shadow_lock held: the writes noted s
 void spend_take_locked(void);            // shadow_lock and touch_lock held
 void sdone_drain(void);                  // shadow_lock held: noted writes in, written-back ones out
 void wback_reset(void);                  // shadow_lock held (vk_mem_shutdown)
+int mmerge_map(const PoolRec *r, uint64_t addr, uint64_t size, uint64_t fence, uint64_t *mask, int words);
+extern int mmerge_map_check;   // MKW_MMERGE_MAP=check
 
 // vk_mem_shadow.c parts that vk_mem_capture.c uses
 extern PlatMutex shadow_lock;
@@ -236,8 +244,8 @@ extern int race_on;   // -1 until race_level reads the switch
 int race_level(void);
 void race_note(const PoolRec *r, uint64_t lo, uint64_t hi);              // recording thread, at a resolve
 // shadow_lock held: the newest unfinished fence reading bytes of [a, b) that the copy changes, 0 none
-uint64_t race_check(const PoolRec *r, uint64_t a, uint64_t b, uint64_t sync, const uint8_t *old);
-void race_wait(uint64_t fence);   // shadow_lock held: MKW_FENCE_EARLY, before a copy race_check flagged
+uint64_t race_check(const PoolRec *r, uint64_t a, uint64_t b, uint64_t sync, const uint8_t *old, int whole);
+void race_wait(uint64_t fence);   // shadow_lock held: before a copy or merge race_check flagged
 void race_log(uint64_t frame);
 extern uint64_t watch_hi;   // MKW_SHADOW_WATCH: nonzero when some range's shadow changes are logged
 void watch_init(void);

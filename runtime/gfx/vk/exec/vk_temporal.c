@@ -939,6 +939,23 @@ unsigned vk_tmp_ffx_view;
 // Windows DLL does, and so does XeSS.
 static int splits_views(int engine) { return engine == VK_TMP_DLSS || (FSR_SPLIT && engine == VK_TMP_FSR3); }
 
+// The scene's draws and the jittered ones, counted per recording thread and added when its chunk ends or the frame is
+// presented (MKW_COUNT_LOCAL). Two locked adds a draw from every chunk thread, on the cache lines each draw reads T.jdepth,
+// jw and jh from, were ~2 % of the chunk threads' cycles (24 karts, Ryzen 7 5700X3D, 30/12/2026).
+static _Thread_local uint32_t scene_t, jit_t;
+static inline void count_scene(void) {
+    if (vk_count_local()) scene_t++;
+    else __atomic_fetch_add(&T.scene_draws, 1, __ATOMIC_RELAXED);
+}
+static inline void count_jit(void) {
+    if (vk_count_local()) jit_t++;
+    else __atomic_fetch_add(&T.jit_draws, 1, __ATOMIC_RELAXED);
+}
+void vk_tmp_count_flush(void) {
+    if (scene_t) __atomic_fetch_add(&T.scene_draws, scene_t, __ATOMIC_RELAXED), scene_t = 0;
+    if (jit_t) __atomic_fetch_add(&T.jit_draws, jit_t, __ATOMIC_RELAXED), jit_t = 0;
+}
+
 int vk_tmp_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs) {
     int jit = 0, scene = 0;
     if (vs && !T.right && wheel_feel_wanted()) {   // a racing wheel's road feel (input/kart_feel.c): each scene camera's inverse view
@@ -962,7 +979,7 @@ int vk_tmp_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs) {
         jit = scene && T.debug != 3;
     }
     draw_scene = scene;
-    if (scene) __atomic_fetch_add(&T.scene_draws, 1, __ATOMIC_RELAXED);
+    if (scene) count_scene();
     {
         static int on = -1, n;
         if (on < 0) on = cfg_get("MKW_TEMPORAL_TRACE") ? atoi(cfg_get("MKW_TEMPORAL_TRACE")) : 0;
@@ -977,7 +994,7 @@ int vk_tmp_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs) {
     }
     if (jit && seg_cap) seg_bad(SEGB_TEMPORAL);   // MKW_SEG: the jitter changes every frame
     if (jit != draw_jit) draw_jit = jit, ex->dirty |= VK_EXEC_DIRTY_VIEWPORT;
-    if (jit) __atomic_fetch_add(&T.jit_draws, 1, __ATOMIC_RELAXED);
+    if (jit) count_jit();
     // the SMAA blend is followed also with the upscaler off: the game's own upscale after it draws black in this port
     // (vanilla runs with 3D lines below the screen's, 15/11/2026), and vk_tmp_dispatch then scales it itself
     int fxaa = T.engine == VK_TMP_OFF && vk_fxaa_on();   // the upscalers smooth the edges themselves
@@ -2182,6 +2199,7 @@ void vk_tmp_one_eye(void) {
 }
 
 void vk_tmp_present(uint64_t frame) {
+    vk_tmp_count_flush();   // the replay thread's own draws; the chunks added theirs
     vk_vrs_present();
     int views = vk_exec_frame_views();
     split_frame_note(frame, views);

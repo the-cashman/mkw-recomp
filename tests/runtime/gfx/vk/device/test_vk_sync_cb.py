@@ -49,8 +49,9 @@ static int plat_inc32(volatile int32_t *p) { return ++*p; }
 
 // ---- the chunks
 typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } Ent;
-typedef struct { int bad, counters; uint64_t drops, op0; struct { int n; Ent *e; } done; VkCommandBuffer cb; } Chunk;
-static struct { int sent, avail, nch, lock, finished, n_again, drops_early; int ready[8]; Chunk ch[8];
+typedef struct { int img; uint32_t pending; float depth; } VkExecLayers;
+typedef struct { VkExecLayers lay, left; int bad, counters; uint64_t drops, op0; struct { int n; Ent *e; } done; VkCommandBuffer cb; } Chunk;
+static struct { int sent, avail, nch, lock, finished, n_again, n_layagain, drops_early; int ready[8]; Chunk ch[8];
                 struct { int nfbl, dopt_img; VkCommandBuffer cb; } *ex; uint64_t first_ns, t_job; } P;
 static int again_fails;   // the chunk whose second recording fails too
 #define MAX_CHUNKS 8
@@ -65,7 +66,7 @@ static int vk_usnap_regions(void) { return 0; }
 static int wrong_hits(const Chunk *c) { (void)c; return 0; }
 static void chunk_record(int k, int t, int again) { (void)t; P.ch[k].bad = again && k == again_fails; printf("again %d ", k); }
 static void vk_exec_frame_add(const int *c) { (void)c; }
-static void vk_completion_add(uint64_t f, void (*fn)(void *), void *a) { (void)f, (void)fn, (void)a; }
+static void vk_completion_ent(Ent e) { (void)e; }
 #define vk_exec_barrier(x) (void)(x)
 #define vk_exec_barrier_whole(x) (void)(x)
 #define vk_exec_pass_end(x) (void)(x)
@@ -94,6 +95,7 @@ int main(int argc, char **argv) {
         P.ex = &ex, P.nch = P.avail = 4, again_fails = atoi(argv[2]);
         for (int k = 0; k < 4; k++) P.ready[k] = 1, P.ch[k].cb = &cb[k];
         P.ch[2].bad = 1;
+        if (!strcmp(argv[1], "layers")) P.ch[2].left.pending = P.ch[3].lay.pending = 1;
         send_ready(1);
         printf("freed %d", freed);
     }
@@ -107,7 +109,9 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
     heads = ("int vk_cb_fail_now(", "VkResult vk_cb_begin(", "int vk_cb_end(", "static int part_cbs(")
     cuts = {
         "cb.inc": "\n".join(srccut.function(SOURCE, h) for h in heads),
-        "par.inc": srccut.function(CHUNKS, "static void chunk_failed(")
+        "par.inc": srccut.function(CHUNKS, "static int lay_trim(")
+        + "\n"
+        + srccut.function(CHUNKS, "static void chunk_failed(")
         + "\n"
         + srccut.function(CHUNKS, "static void send_ready(int wait) {"),
     }
@@ -127,6 +131,8 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         (("part", "4"), "01235"),
         (("chunks", "-1"), "again 2 sent 0 sent 1 sent 2 sent 3 freed 1"),
         (("chunks", "2"), "again 2 sent 0 sent 1 sent 3 freed 1"),
+        (("layers", "-1"), "again 2 sent 0 sent 1 sent 2 sent 3 freed 1"),
+        (("layers", "2"), "again 2 again 3 sent 0 sent 1 sent 3 freed 1"),  # redo clears the failed chunk promised
     ],
 )
 def test_a_failed_recording_is_not_submitted(exe: Path, args: tuple[str, ...], says: str) -> None:
